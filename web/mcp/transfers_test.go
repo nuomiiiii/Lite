@@ -1618,3 +1618,216 @@ func TestFileToolReusedWaiterClearWakesPeerBeforeSignal(t *testing.T) {
 		t.Fatalf("opWait leaked waiter for %s", opID)
 	}
 }
+
+func TestAgentTransferCompleteIdempotentReplayAndCancelledState(t *testing.T) {
+	f := setupTransferFixture(t, v2.MCPFileTransferVersion)
+	payload := []byte("idempotent-complete-payload")
+	sum := sha256.Sum256(payload)
+	shaHex := hex.EncodeToString(sum[:])
+
+	// 1. Upload complete idempotent replay returns 200 OK while other endpoints return 410 + state.
+	_, prepResp := f.callMCPTool(t, "file_upload_prepare", map[string]any{
+		"agent_uuid":      f.node.UUID,
+		"path":            "/tmp/replay-up.bin",
+		"size":            len(payload),
+		"expected_sha256": shaHex,
+	})
+	prep, isErr := structuredToolPayload(t, prepResp)
+	if isErr {
+		t.Fatalf("upload prepare failed: %#v", prep)
+	}
+	transferID := prep["transfer_id"].(string)
+	capToken := prep["capability_token"].(string)
+
+	patchReq := httptest.NewRequest(http.MethodPatch, "/mcp/transfers/"+transferID+"/content", bytes.NewReader(payload))
+	patchReq.Header.Set("Authorization", "Transfer "+capToken)
+	patchReq.Header.Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
+	patchRec := httptest.NewRecorder()
+	f.engine.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("patch status=%d body=%s", patchRec.Code, patchRec.Body.String())
+	}
+
+	compClientReq := httptest.NewRequest(http.MethodPost, "/mcp/transfers/"+transferID+"/complete", nil)
+	compClientReq.Header.Set("Authorization", "Transfer "+capToken)
+	compClientRec := httptest.NewRecorder()
+	f.engine.ServeHTTP(compClientRec, compClientReq)
+	if compClientRec.Code != http.StatusAccepted {
+		t.Fatalf("client complete status=%d body=%s", compClientRec.Code, compClientRec.Body.String())
+	}
+	if len(f.dispatched) != 1 {
+		t.Fatalf("expected 1 dispatched transfer event, got %d", len(f.dispatched))
+	}
+	agentTicket := f.dispatched[0].AgentTicket
+
+	completeBody := fmt.Sprintf(`{"size":%d,"sha256":%q}`, len(payload), shaHex)
+	sendAgentComplete := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/clients/transfers/"+transferID+"/complete", strings.NewReader(body))
+		req.Header.Set("X-Test-Agent-UUID", f.node.UUID)
+		req.Header.Set("X-Lite-Transfer-Ticket", agentTicket)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		f.engine.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := sendAgentComplete(completeBody); rec.Code != http.StatusOK {
+		t.Fatalf("first agent complete status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := sendAgentComplete(completeBody); rec.Code != http.StatusOK {
+		t.Fatalf("replayed agent complete status=%d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	if rec := sendAgentComplete(fmt.Sprintf(`{"size":%d,"sha256":%q}`, len(payload), strings.Repeat("b", 64))); rec.Code != http.StatusConflict {
+		t.Fatalf("mismatched replay status=%d, want 409", rec.Code)
+	}
+	failReq := httptest.NewRequest(http.MethodPost, "/api/clients/transfers/"+transferID+"/fail", strings.NewReader(`{"error":"late"}`))
+	failReq.Header.Set("X-Test-Agent-UUID", f.node.UUID)
+	failReq.Header.Set("X-Lite-Transfer-Ticket", agentTicket)
+	failRec := httptest.NewRecorder()
+	f.engine.ServeHTTP(failRec, failReq)
+	if failRec.Code != http.StatusGone || !strings.Contains(failRec.Body.String(), `"state":"completed"`) {
+		t.Fatalf("late /fail after complete status=%d body=%s", failRec.Code, failRec.Body.String())
+	}
+
+	// 2. Download complete replay returns 200 while ready, then 410 + state=cancelled after cancel.
+	_, dlPrepResp := f.callMCPTool(t, "file_download_prepare", map[string]any{
+		"agent_uuid": f.node.UUID,
+		"path":       "/tmp/replay-dl.bin",
+	})
+	dlPrep, isErr := structuredToolPayload(t, dlPrepResp)
+	if isErr {
+		t.Fatalf("download prepare failed: %#v", dlPrep)
+	}
+	dlID := dlPrep["transfer_id"].(string)
+	dlTicket := f.dispatched[len(f.dispatched)-1].AgentTicket
+
+	dlChunkReq := httptest.NewRequest(http.MethodPost, "/api/clients/transfers/"+dlID+"/chunks", bytes.NewReader(payload))
+	dlChunkReq.Header.Set("X-Test-Agent-UUID", f.node.UUID)
+	dlChunkReq.Header.Set("X-Lite-Transfer-Ticket", dlTicket)
+	dlChunkReq.Header.Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
+	dlChunkRec := httptest.NewRecorder()
+	f.engine.ServeHTTP(dlChunkRec, dlChunkReq)
+	if dlChunkRec.Code != http.StatusOK {
+		t.Fatalf("dl chunk status=%d body=%s", dlChunkRec.Code, dlChunkRec.Body.String())
+	}
+
+	sendDLComplete := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/clients/transfers/"+dlID+"/complete", strings.NewReader(completeBody))
+		req.Header.Set("X-Test-Agent-UUID", f.node.UUID)
+		req.Header.Set("X-Lite-Transfer-Ticket", dlTicket)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		f.engine.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := sendDLComplete(); rec.Code != http.StatusOK {
+		t.Fatalf("first dl complete status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := sendDLComplete(); rec.Code != http.StatusOK {
+		t.Fatalf("replayed dl complete while ready status=%d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+
+	_, cancelResp := f.callMCPTool(t, "file_transfer_cancel", map[string]any{"transfer_id": dlID})
+	if _, isErr := structuredToolPayload(t, cancelResp); isErr {
+		t.Fatalf("cancel failed: %#v", cancelResp)
+	}
+	if rec := sendDLComplete(); rec.Code != http.StatusGone || !strings.Contains(rec.Body.String(), `"state":"cancelled"`) {
+		t.Fatalf("complete after cancel status=%d body=%s, want 410 with state=cancelled", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAgentUploadCompleteVsCancelAtomicWinner(t *testing.T) {
+	f := setupTransferFixture(t, v2.MCPFileTransferVersion)
+	payload := []byte("atomic-winner-payload")
+	sum := sha256.Sum256(payload)
+	shaHex := hex.EncodeToString(sum[:])
+
+	_, prepResp := f.callMCPTool(t, "file_upload_prepare", map[string]any{
+		"agent_uuid":      f.node.UUID,
+		"path":            "/tmp/atomic-win.bin",
+		"size":            len(payload),
+		"expected_sha256": shaHex,
+	})
+	prep, isErr := structuredToolPayload(t, prepResp)
+	if isErr {
+		t.Fatalf("upload prepare failed: %#v", prep)
+	}
+	transferID := prep["transfer_id"].(string)
+	capToken := prep["capability_token"].(string)
+
+	patchReq := httptest.NewRequest(http.MethodPatch, "/mcp/transfers/"+transferID+"/content", bytes.NewReader(payload))
+	patchReq.Header.Set("Authorization", "Transfer "+capToken)
+	patchReq.Header.Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
+	patchRec := httptest.NewRecorder()
+	f.engine.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("patch status=%d", patchRec.Code)
+	}
+	compClientReq := httptest.NewRequest(http.MethodPost, "/mcp/transfers/"+transferID+"/complete", nil)
+	compClientReq.Header.Set("Authorization", "Transfer "+capToken)
+	compClientRec := httptest.NewRecorder()
+	f.engine.ServeHTTP(compClientRec, compClientReq)
+	if compClientRec.Code != http.StatusAccepted {
+		t.Fatalf("client complete status=%d", compClientRec.Code)
+	}
+	agentTicket := f.dispatched[0].AgentTicket
+
+	// Interleave a concurrent cancel right before upload complete acquires tr.mu.
+	// Note cancel runs in a goroutine because terminateTransfer acquires tr.ioMu
+	// after updating tr.State under tr.mu, so tr.State transitions to cancelled
+	// immediately while handleAgentTransferComplete still holds tr.ioMu.
+	oldHook := beforeUploadCompleteCommitFn
+	cancelDone := make(chan struct{})
+	beforeUploadCompleteCommitFn = func(id string) {
+		if id != transferID {
+			return
+		}
+		tr := lookupTransfer(id)
+		go func() {
+			defer close(cancelDone)
+			terminateTransfer(tr, transferStateCancelled, "cancelled during complete", opCancelled)
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if tr.isTerminal() {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	t.Cleanup(func() { beforeUploadCompleteCommitFn = oldHook })
+
+	req := httptest.NewRequest(
+		http.MethodPost,
+		"/api/clients/transfers/"+transferID+"/complete",
+		strings.NewReader(fmt.Sprintf(`{"size":%d,"sha256":%q}`, len(payload), shaHex)),
+	)
+	req.Header.Set("X-Test-Agent-UUID", f.node.UUID)
+	req.Header.Set("X-Lite-Transfer-Ticket", agentTicket)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	f.engine.ServeHTTP(rec, req)
+	<-cancelDone
+
+	if rec.Code != http.StatusGone {
+		t.Fatalf("expected 410 Gone when cancel won tr.mu, got status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"state":"cancelled"`) {
+		t.Fatalf("expected state=cancelled in 410 body, got %s", rec.Body.String())
+	}
+
+	// Subsequent replay must also return 410 cancelled, never 200 completed.
+	replayReq := httptest.NewRequest(
+		http.MethodPost,
+		"/api/clients/transfers/"+transferID+"/complete",
+		strings.NewReader(fmt.Sprintf(`{"size":%d,"sha256":%q}`, len(payload), shaHex)),
+	)
+	replayReq.Header.Set("X-Test-Agent-UUID", f.node.UUID)
+	replayReq.Header.Set("X-Lite-Transfer-Ticket", agentTicket)
+	replayReq.Header.Set("Content-Type", "application/json")
+	replayRec := httptest.NewRecorder()
+	f.engine.ServeHTTP(replayRec, replayReq)
+	if replayRec.Code != http.StatusGone || !strings.Contains(replayRec.Body.String(), `"state":"cancelled"`) {
+		t.Fatalf("replay after cancelled transfer status=%d body=%s", replayRec.Code, replayRec.Body.String())
+	}
+}

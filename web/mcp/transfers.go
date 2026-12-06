@@ -104,9 +104,10 @@ type mcpTransfer struct {
 	ClientServed      bool
 	ServedIntervals   []byteInterval
 	ServedOverflow    bool
-	CapabilityHash    string
-	AgentTicketHash   string
-	State             string
+	CapabilityHash      string
+	AgentTicketHash     string
+	CompletedTicketHash string
+	State               string
 	Error             string
 	TempPath          string
 	CreatedAt         time.Time
@@ -139,6 +140,7 @@ var (
 	mcpTransferNowFunc             = func() time.Time { return time.Now().UTC() }
 	mcpTransferMaxCap              = mcpTransferMaxReservedBytes
 	beforeUploadTransferRegisterFn func(opID string)
+	beforeUploadCompleteCommitFn   func(transferID string)
 )
 
 func publishTransferResult(opID string, tr *mcpTransfer, err error) {
@@ -1001,20 +1003,21 @@ func findTransferByOperationID(leaseID, opID string) *mcpTransfer {
 }
 
 func terminateTransfer(tr *mcpTransfer, finalState, errMsg, opState string) {
-	terminateTransferWithIO(tr, finalState, errMsg, opState, false)
+	terminateTransferWithIO(tr, finalState, errMsg, opState, false, "")
 }
 
 func terminateTransferLockedIO(tr *mcpTransfer, finalState, errMsg, opState string) {
-	terminateTransferWithIO(tr, finalState, errMsg, opState, true)
+	terminateTransferWithIO(tr, finalState, errMsg, opState, true, "")
 }
 
 // terminateTransferWithIO atomically transitions tr to a terminal state,
 // immediately cancels active I/O contexts, serializes V2 event queue removal
 // with tr.ioMu (preventing dispatch-after-cancel races), and releases storage
 // reservation only once the temporary file has actually been removed.
-func terminateTransferWithIO(tr *mcpTransfer, finalState, errMsg, opState string, ioLocked bool) {
+// It returns true iff this call won the terminal state transition.
+func terminateTransferWithIO(tr *mcpTransfer, finalState, errMsg, opState string, ioLocked bool, completedSHA string) bool {
 	if tr == nil {
-		return
+		return false
 	}
 	now := mcpTransferNowFunc()
 	var removePath string
@@ -1025,9 +1028,17 @@ func terminateTransferWithIO(tr *mcpTransfer, finalState, errMsg, opState string
 	var exitCode int
 
 	tr.mu.Lock()
-	if transferStateIsTerminal(tr.State) {
+	if tr.CleanupPending || transferStateIsTerminal(tr.State) {
 		tr.mu.Unlock()
-		return
+		return false
+	}
+	if finalState == transferStateCompleted {
+		if completedSHA != "" {
+			tr.ActualSHA256 = completedSHA
+		}
+		tr.CompletedTicketHash = tr.AgentTicketHash
+	} else {
+		tr.CompletedTicketHash = ""
 	}
 	tr.State = finalState
 	tr.Error = strings.TrimSpace(errMsg)
@@ -1075,6 +1086,7 @@ func terminateTransferWithIO(tr *mcpTransfer, finalState, errMsg, opState string
 	if opID != "" {
 		updateTransferOperationTerminal(opID, opState, exitCode, summary, now)
 	}
+	return true
 }
 
 func updateTransferOperationTerminal(opID, state string, exitCode int, summary string, now time.Time) {
@@ -1653,60 +1665,103 @@ func handleClientTransferDownload(c *gin.Context, transferID string) {
 // --- Agent <-> Lite HTTP Data Plane ---
 
 func authenticateAgentTransfer(c *gin.Context) (*mcpTransfer, bool) {
+	tr, _, ok := authenticateAgentTransferWithReplay(c, false)
+	return tr, ok
+}
+
+func isAgentCompleteReplayState(direction, state string) bool {
+	if direction == transferDirUpload {
+		return state == transferStateCompleted
+	}
+	if direction == transferDirDownload {
+		return state == transferStateReady || state == transferStateCompleted
+	}
+	return false
+}
+
+func authenticateAgentTransferWithReplay(c *gin.Context, allowCompleteReplay bool) (*mcpTransfer, bool, bool) {
 	setTransferSecurityHeaders(c)
 	if !isMCPEnabled() || !isRemoteMgmtEnabled() {
 		c.JSON(http.StatusForbidden, gin.H{"error": ErrMCPDisabled.Error()})
-		return nil, false
+		return nil, false, false
 	}
 	transferID := strings.TrimSpace(c.Param("transfer_id"))
 	if !validTransferID(transferID) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "transfer not found"})
-		return nil, false
+		return nil, false, false
 	}
 	clientUUID := strings.TrimSpace(c.GetString("client_uuid"))
 	if clientUUID == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "agent authentication required"})
-		return nil, false
+		return nil, false, false
 	}
 	tr := lookupTransfer(transferID)
 	if tr == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "transfer not found"})
-		return nil, false
+		return nil, false, false
 	}
 	now := mcpTransferNowFunc()
 	tr.mu.Lock()
-	terminal := transferStateIsTerminal(tr.State) || tr.CleanupPending
+	curState := tr.State
+	direction := tr.Direction
+	terminal := transferStateIsTerminal(curState) || tr.CleanupPending
 	expiry := tr.effectiveExpiryLocked()
 	expectedTicketHash := tr.AgentTicketHash
+	completedTicketHash := tr.CompletedTicketHash
 	expectedAgentUUID := tr.AgentUUID
 	leaseID := tr.LeaseID
 	tr.mu.Unlock()
 
+	ticket := strings.TrimSpace(c.GetHeader("X-Lite-Transfer-Ticket"))
+	if allowCompleteReplay && isAgentCompleteReplayState(direction, curState) && completedTicketHash != "" {
+		if expectedAgentUUID != clientUUID {
+			c.JSON(http.StatusForbidden, gin.H{"error": "transfer does not belong to this agent"})
+			return nil, false, false
+		}
+		if ticket == "" || subtle.ConstantTimeCompare([]byte(hashToken(ticket)), []byte(completedTicketHash)) != 1 {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid agent transfer ticket"})
+			return nil, false, false
+		}
+		if curState == transferStateReady {
+			if !expiry.After(now) {
+				terminateTransfer(tr, transferStateExpired, "transfer expired", opExpired)
+				c.JSON(http.StatusGone, gin.H{"error": "transfer expired", "state": transferStateExpired})
+				return nil, false, false
+			}
+			lease, err := loadLiveLease(leaseID, now)
+			if err != nil || !leaseContainsNode(lease, clientUUID) {
+				terminateTransfer(tr, transferStateRevoked, "authorization is no longer active", opCancelled)
+				c.JSON(http.StatusForbidden, gin.H{"error": ErrLeaseInactive.Error()})
+				return nil, false, false
+			}
+		}
+		return tr, true, true
+	}
+
 	if terminal {
-		c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
-		return nil, false
+		c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active", "state": curState})
+		return nil, false, false
 	}
 	if !expiry.After(now) {
 		terminateTransfer(tr, transferStateExpired, "transfer expired", opExpired)
-		c.JSON(http.StatusGone, gin.H{"error": "transfer expired"})
-		return nil, false
+		c.JSON(http.StatusGone, gin.H{"error": "transfer expired", "state": transferStateExpired})
+		return nil, false, false
 	}
 	if expectedAgentUUID != clientUUID {
 		c.JSON(http.StatusForbidden, gin.H{"error": "transfer does not belong to this agent"})
-		return nil, false
+		return nil, false, false
 	}
-	ticket := strings.TrimSpace(c.GetHeader("X-Lite-Transfer-Ticket"))
 	if ticket == "" || expectedTicketHash == "" || subtle.ConstantTimeCompare([]byte(hashToken(ticket)), []byte(expectedTicketHash)) != 1 {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid agent transfer ticket"})
-		return nil, false
+		return nil, false, false
 	}
 	lease, err := loadLiveLease(leaseID, now)
 	if err != nil || !leaseContainsNode(lease, clientUUID) {
 		terminateTransfer(tr, transferStateRevoked, "authorization is no longer active", opCancelled)
 		c.JSON(http.StatusForbidden, gin.H{"error": ErrLeaseInactive.Error()})
-		return nil, false
+		return nil, false, false
 	}
-	return tr, true
+	return tr, false, true
 }
 
 func handleAgentTransferGetChunk(c *gin.Context) {
@@ -1935,18 +1990,10 @@ func handleAgentTransferPostChunk(c *gin.Context) {
 }
 
 func handleAgentTransferComplete(c *gin.Context) {
-	tr, ok := authenticateAgentTransfer(c)
+	tr, replay, ok := authenticateAgentTransferWithReplay(c, true)
 	if !ok {
 		return
 	}
-	if !tr.beginIO() {
-		c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
-		return
-	}
-	defer tr.endIO()
-
-	tr.ioMu.Lock()
-	defer tr.ioMu.Unlock()
 
 	var body struct {
 		Size   *int64 `json:"size,omitempty"`
@@ -1972,10 +2019,64 @@ func handleAgentTransferComplete(c *gin.Context) {
 		return
 	}
 
+	replyCompletedReplay := func() bool {
+		ticket := strings.TrimSpace(c.GetHeader("X-Lite-Transfer-Ticket"))
+		tr.mu.Lock()
+		canReplay := isAgentCompleteReplayState(tr.Direction, tr.State) &&
+			tr.CompletedTicketHash != "" &&
+			ticket != "" &&
+			subtle.ConstantTimeCompare([]byte(hashToken(ticket)), []byte(tr.CompletedTicketHash)) == 1
+		declaredSize := tr.DeclaredSize
+		actualSHA := tr.ActualSHA256
+		tr.mu.Unlock()
+		if !canReplay {
+			return false
+		}
+		if body.Size != nil && *body.Size != declaredSize {
+			c.JSON(http.StatusConflict, gin.H{"error": "agent reported size mismatch"})
+			return true
+		}
+		if sha != "" && actualSHA != "" && !strings.EqualFold(sha, actualSHA) {
+			c.JSON(http.StatusConflict, gin.H{"error": "agent reported sha256 mismatch"})
+			return true
+		}
+		c.JSON(http.StatusOK, tr.statusPayload())
+		return true
+	}
+
+	if replay {
+		if replyCompletedReplay() {
+			return
+		}
+		tr.mu.Lock()
+		curState := tr.State
+		tr.mu.Unlock()
+		c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active", "state": curState})
+		return
+	}
+	if !tr.beginIO() {
+		if replyCompletedReplay() {
+			return
+		}
+		tr.mu.Lock()
+		curState := tr.State
+		tr.mu.Unlock()
+		c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active", "state": curState})
+		return
+	}
+	defer tr.endIO()
+
+	tr.ioMu.Lock()
+	defer tr.ioMu.Unlock()
+
 	tr.mu.Lock()
 	if tr.CleanupPending || transferStateIsTerminal(tr.State) {
+		curState := tr.State
 		tr.mu.Unlock()
-		c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
+		if replyCompletedReplay() {
+			return
+		}
+		c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active", "state": curState})
 		return
 	}
 	direction := tr.Direction
@@ -2000,22 +2101,31 @@ func handleAgentTransferComplete(c *gin.Context) {
 			c.JSON(http.StatusConflict, gin.H{"error": "agent reported sha256 mismatch"})
 			return
 		}
-		tr.mu.Lock()
-		if tr.CleanupPending || transferStateIsTerminal(tr.State) {
+		if beforeUploadCompleteCommitFn != nil {
+			beforeUploadCompleteCommitFn(tr.ID)
+		}
+		if !terminateTransferWithIO(tr, transferStateCompleted, "", opSucceeded, true, sha) {
+			if replyCompletedReplay() {
+				return
+			}
+			tr.mu.Lock()
+			curState := tr.State
 			tr.mu.Unlock()
-			c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
+			c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active", "state": curState})
 			return
 		}
-		if sha != "" {
-			tr.ActualSHA256 = sha
-		}
-		tr.mu.Unlock()
-		terminateTransferLockedIO(tr, transferStateCompleted, "", opSucceeded)
 		c.JSON(http.StatusOK, tr.statusPayload())
 		return
 	}
 
 	if direction == transferDirDownload {
+		if state == transferStateReady {
+			if replyCompletedReplay() {
+				return
+			}
+			c.JSON(http.StatusConflict, gin.H{"error": "download is not collecting", "state": state})
+			return
+		}
 		if state != transferStateCollecting {
 			c.JSON(http.StatusConflict, gin.H{"error": "download is not collecting", "state": state})
 			return
@@ -2037,13 +2147,15 @@ func handleAgentTransferComplete(c *gin.Context) {
 		now := mcpTransferNowFunc()
 		tr.mu.Lock()
 		if tr.CleanupPending || transferStateIsTerminal(tr.State) || tr.State != transferStateCollecting {
+			curState := tr.State
 			tr.mu.Unlock()
-			c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active"})
+			c.JSON(http.StatusGone, gin.H{"error": "transfer is no longer active", "state": curState})
 			return
 		}
 		tr.DeclaredSize = declaredSize
 		tr.ActualSHA256 = sha
 		tr.State = transferStateReady
+		tr.CompletedTicketHash = tr.AgentTicketHash
 		tr.AgentTicketHash = ""
 		if tr.ActivatedAt.IsZero() {
 			tr.ActivatedAt = now
