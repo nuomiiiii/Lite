@@ -72,6 +72,7 @@ func registerAgentRoutes(r *gin.Engine) {
 		agentOnly.GET("/v2/rpc", client.WebSocketV2RPC)
 		agentOnly.POST("/v2/rpc", client.UploadV2RPC)
 		agentOnly.GET("/remote", remote.EstablishAgent)
+		mcp.RegisterAgent(agentOnly)
 	}
 }
 

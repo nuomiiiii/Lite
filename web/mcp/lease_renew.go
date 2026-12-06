@@ -24,8 +24,17 @@ func startMCPBackground() {
 func runExecutionLeaseRenewal() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	cleanupCounter := 0
 	for range ticker.C {
 		renewRunningExecutionLeases()
+		cleanupCounter++
+		if cleanupCounter >= 6 {
+			cleanupCounter = 0
+			now := time.Now().UTC()
+			pruneExpiredDownloads(now)
+			pruneTransientOutputs(now)
+			pruneExpiredTransfers(now)
+		}
 	}
 }
 

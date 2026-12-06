@@ -3,6 +3,7 @@ package mcp
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"sync"
 	"time"
@@ -14,11 +15,79 @@ import (
 	"gorm.io/gorm"
 )
 
-var (
-	opWaitMu   sync.Mutex
-	opWait     = map[string]chan struct{}{}
-	createOpMu sync.Mutex
+const (
+	transientOutputTTL      = 2 * time.Minute
+	maxTransientOutputBytes = 2 << 20
 )
+
+type transientOperationOutput struct {
+	output    string
+	truncated bool
+	expiresAt time.Time
+}
+
+var (
+	opWaitMu          sync.Mutex
+	opWait            = map[string]chan struct{}{}
+	createOpMu        sync.Mutex
+	opTransientMu     sync.Mutex
+	opTransientOutput = map[string]transientOperationOutput{}
+)
+
+func storeTransientOutput(opID, output string, truncated bool, now time.Time) {
+	opTransientMu.Lock()
+	opTransientOutput[opID] = transientOperationOutput{
+		output:    output,
+		truncated: truncated,
+		expiresAt: now.Add(transientOutputTTL),
+	}
+	opTransientMu.Unlock()
+}
+
+func takeTransientOutput(opID string) (string, bool, bool) {
+	opTransientMu.Lock()
+	entry, ok := opTransientOutput[opID]
+	if ok {
+		delete(opTransientOutput, opID)
+	}
+	opTransientMu.Unlock()
+	if !ok || time.Now().UTC().After(entry.expiresAt) {
+		return "", false, false
+	}
+	return entry.output, entry.truncated, true
+}
+
+func pruneTransientOutputs(now time.Time) {
+	opTransientMu.Lock()
+	for id, entry := range opTransientOutput {
+		if !entry.expiresAt.After(now) {
+			delete(opTransientOutput, id)
+		}
+	}
+	opTransientMu.Unlock()
+}
+
+func summarizeDownloadReadOutput(raw string) string {
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return `{"omitted":true}`
+	}
+	delete(payload, "content")
+	if nested, ok := payload["data"].(map[string]any); ok {
+		delete(nested, "content")
+		nested["content_omitted"] = true
+	} else {
+		payload["content_omitted"] = true
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return `{"omitted":true}`
+	}
+	if len(encoded) > AdminOutputPreviewMax {
+		return string(encoded[:AdminOutputPreviewMax])
+	}
+	return string(encoded)
+}
 
 func waitOperation(id string) <-chan struct{} {
 	opWaitMu.Lock()
@@ -41,6 +110,26 @@ func signalOperation(id string) {
 		case <-ch:
 		default:
 			close(ch)
+		}
+	}
+}
+
+func clearOperationWaiter(id string, ch <-chan struct{}) {
+	if ch == nil {
+		return
+	}
+	opWaitMu.Lock()
+	var toClose chan struct{}
+	if existing, ok := opWait[id]; ok && existing == ch {
+		delete(opWait, id)
+		toClose = existing
+	}
+	opWaitMu.Unlock()
+	if toClose != nil {
+		select {
+		case <-toClose:
+		default:
+			close(toClose)
 		}
 	}
 }
@@ -149,9 +238,35 @@ func CompleteOperation(taskID, agentUUID string, params v2.TaskResultParams) boo
 	state := classifyTaskResult(params)
 	output := params.Result
 	truncated := false
-	if len(output) > MaxOutputCache {
+	if op.ToolName == "file.download.read" {
+		raw := params.Result
+		if len(raw) > maxTransientOutputBytes {
+			raw = raw[:maxTransientOutputBytes]
+			truncated = true
+		}
+		storeTransientOutput(op.ID, raw, truncated, now)
+		if truncated {
+			output = `{"omitted":true,"truncated":true}`
+		} else {
+			output = summarizeDownloadReadOutput(raw)
+		}
+	} else if len(output) > MaxOutputCache {
 		output = output[:MaxOutputCache]
 		truncated = true
+	}
+	if op.ToolName == "file.transfer.upload" || op.ToolName == "file.transfer.download" {
+		if tr := findTransferByOperationID(op.LeaseID, op.ID); tr != nil && !tr.isTerminal() {
+			finalState := transferStateFailed
+			opState := state
+			if state == opExpired || state == opUnknown || mcpResultWeak(params) {
+				finalState = transferStateExpired
+				opState = opExpired
+			} else if state == opCancelled {
+				finalState = transferStateCancelled
+			}
+			terminateTransfer(tr, finalState, params.Result, opState)
+			return true
+		}
 	}
 	started := op.StartedAt
 	if started == nil {
@@ -371,6 +486,8 @@ func stopLeaseOperations(leaseID string, revoke bool) {
 			agent_runtime.DispatchV2Event(uuid, v2.MethodAgentMCPRevoke, v2.MCPRevokeParams{LeaseID: leaseID})
 		}
 	}
+	forgetLeaseDownloads(leaseID)
+	cancelLeaseTransfers(leaseID, revoke)
 	remote.CloseMCPLeaseSessions(leaseID)
 }
 

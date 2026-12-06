@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -9,11 +10,15 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/utils"
-	"github.com/nuomiiiii/lite/web/api/remote"
 )
+
+const maxMCPRequestBodyBytes = 2 << 20
 
 func handleMCP(c *gin.Context) {
 	if abortIfMCPDisabled(c) {
+		return
+	}
+	if !requireAllowedMCPOrigin(c) {
 		return
 	}
 	applyMCORS(c)
@@ -36,13 +41,23 @@ func handleMCP(c *gin.Context) {
 	if abortIfMCPDisabled(c) {
 		return
 	}
-	if !remote.RemoteManagementEnabled() {
+	if !isRemoteMgmtEnabled() {
 		mcpChallenge(c, "invalid_token", ErrRemoteDisabled.Error())
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(c.Request.Body, 2<<20))
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxMCPRequestBodyBytes)
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxMCPRequestBodyBytes+1))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, jsonRPCError(nil, -32600, "request body too large"))
+			return
+		}
 		c.JSON(http.StatusBadRequest, jsonRPCError(nil, -32700, "failed to read request"))
+		return
+	}
+	if len(body) > maxMCPRequestBodyBytes {
+		c.JSON(http.StatusRequestEntityTooLarge, jsonRPCError(nil, -32600, "request body too large"))
 		return
 	}
 	messages, batch, err := parseJSONRPC(body)
@@ -99,10 +114,14 @@ func dispatchRPC(c *gin.Context, lease models.MCPLease, message map[string]any) 
 				"isError": true,
 			})
 		}
-		encoded, _ := json.Marshal(result)
+		payload, extraContent := unwrapToolResult(result)
+		encoded, _ := json.Marshal(payload)
+		content := make([]gin.H, 0, 1+len(extraContent))
+		content = append(content, gin.H{"type": "text", "text": string(encoded)})
+		content = append(content, extraContent...)
 		return jsonRPCResult(id, gin.H{
-			"content":           []gin.H{{"type": "text", "text": string(encoded)}},
-			"structuredContent": result,
+			"content":           content,
+			"structuredContent": payload,
 			"isError":           false,
 		})
 	default:

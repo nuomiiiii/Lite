@@ -65,6 +65,7 @@ func init() {
 	})
 	accounts.AddUserSecurityListener(RevokeUser)
 	remotectl.AddRevokeAllListener(func() {
+		cancelAllTransfers(transferStateRevoked, "remote management disabled")
 		_ = revokeActiveLeases("", "", reasonRemoteOff)
 	})
 	remotectl.AddRevokeLoginListener(func(loginSession string) {
@@ -200,6 +201,10 @@ func leaseContainsNode(lease models.MCPLease, uuid string) bool {
 
 func agentSupportsMCP(client models.Client) bool {
 	return client.RemoteControlEnabled && client.MCPFull && client.MCPFullVersion >= v2.MCPFullVersion
+}
+
+func agentSupportsMCPTransfer(client models.Client) bool {
+	return agentSupportsMCP(client) && client.MCPFullVersion >= v2.MCPFileTransferVersion
 }
 
 func countActiveLeases(userUUID string) (global int, user int, err error) {
