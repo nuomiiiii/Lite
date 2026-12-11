@@ -40,7 +40,7 @@ type Settings struct {
 	SessionTTLSeconds      int    `json:"session_ttl_seconds" default:"86400"`
 	// GeoIP 配置
 	GeoIpEnabled  bool   `json:"geo_ip_enabled" default:"true"`
-	GeoIpProvider string `json:"geo_ip_provider" default:"ipinfo"` // empty, mmdb, ip-api, geojs
+	GeoIpProvider string `json:"geo_ip_provider" default:"ipinfo"` // empty, mmdb, ip-api, geojs, ipinfo, ip2location
 	// OAuth 配置
 	OAuthEnabled          bool   `json:"o_auth_enabled" default:"false"`
 	OAuthProvider         string `json:"o_auth_provider" default:"github"`
