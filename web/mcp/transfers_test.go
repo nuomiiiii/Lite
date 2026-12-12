@@ -938,25 +938,22 @@ func TestHTTPFileTransferUploadPrepareIdempotentRetryRotatesToken(t *testing.T) 
 	}
 }
 
-func TestHTTPFileTransferDownloadTailRangeDoesNotMarkCompleted(t *testing.T) {
-	f := setupTransferFixture(t, v2.MCPFileTransferVersion)
-	content := []byte("0123456789abcdef")
+func (f *transferTestFixture) prepareReadyDownload(t *testing.T, content []byte) (string, string, string) {
+	t.Helper()
+	_, prepResp := f.callMCPTool(t, "file_download_prepare", map[string]any{
+		"agent_uuid": f.node.UUID,
+		"path":       "/var/log/tail.bin",
+	})
+	prep, isErr := structuredToolPayload(t, prepResp)
+	if isErr {
+		t.Fatalf("prepare failed: %#v", prep)
+	}
+	trID := prep["transfer_id"].(string)
+	capTok := prep["capability_token"].(string)
+	opID := prep["operation_id"].(string)
+	agentTicket := f.dispatched[len(f.dispatched)-1].AgentTicket
 
-	prepareReady := func() (string, string, string) {
-		t.Helper()
-		_, prepResp := f.callMCPTool(t, "file_download_prepare", map[string]any{
-			"agent_uuid": f.node.UUID,
-			"path":       "/var/log/tail.bin",
-		})
-		prep, isErr := structuredToolPayload(t, prepResp)
-		if isErr {
-			t.Fatalf("prepare failed: %#v", prep)
-		}
-		trID := prep["transfer_id"].(string)
-		capTok := prep["capability_token"].(string)
-		opID := prep["operation_id"].(string)
-		agentTicket := f.dispatched[len(f.dispatched)-1].AgentTicket
-
+	if len(content) > 0 {
 		reqPush := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:27777/api/clients/transfers/"+trID+"/chunks", bytes.NewReader(content))
 		reqPush.Header.Set("X-Test-Agent-UUID", f.node.UUID)
 		reqPush.Header.Set("X-Lite-Transfer-Ticket", agentTicket)
@@ -966,20 +963,25 @@ func TestHTTPFileTransferDownloadTailRangeDoesNotMarkCompleted(t *testing.T) {
 		if recPush.Code != http.StatusOK {
 			t.Fatalf("push status=%d body=%s", recPush.Code, recPush.Body.String())
 		}
-		compBody, _ := json.Marshal(map[string]any{"size": len(content)})
-		reqComp := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:27777/api/clients/transfers/"+trID+"/complete", bytes.NewReader(compBody))
-		reqComp.Header.Set("X-Test-Agent-UUID", f.node.UUID)
-		reqComp.Header.Set("X-Lite-Transfer-Ticket", agentTicket)
-		recComp := httptest.NewRecorder()
-		f.engine.ServeHTTP(recComp, reqComp)
-		if recComp.Code != http.StatusOK {
-			t.Fatalf("complete status=%d body=%s", recComp.Code, recComp.Body.String())
-		}
-		return trID, capTok, opID
 	}
+	compBody, _ := json.Marshal(map[string]any{"size": len(content)})
+	reqComp := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:27777/api/clients/transfers/"+trID+"/complete", bytes.NewReader(compBody))
+	reqComp.Header.Set("X-Test-Agent-UUID", f.node.UUID)
+	reqComp.Header.Set("X-Lite-Transfer-Ticket", agentTicket)
+	recComp := httptest.NewRecorder()
+	f.engine.ServeHTTP(recComp, reqComp)
+	if recComp.Code != http.StatusOK {
+		t.Fatalf("complete status=%d body=%s", recComp.Code, recComp.Body.String())
+	}
+	return trID, capTok, opID
+}
+
+func TestHTTPFileTransferDownloadTailRangeDoesNotMarkCompleted(t *testing.T) {
+	f := setupTransferFixture(t, v2.MCPFileTransferVersion)
+	content := []byte("0123456789abcdef")
 
 	// Case 1: Only tail range requested -> must expire, NOT mark completed/succeeded.
-	trID1, tok1, opID1 := prepareReady()
+	trID1, tok1, opID1 := f.prepareReadyDownload(t, content)
 	reqTail := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:27777/mcp/transfers/"+trID1+"/content", nil)
 	reqTail.Header.Set("Authorization", "Transfer "+tok1)
 	reqTail.Header.Set("Range", "bytes=-1")
@@ -1002,7 +1004,7 @@ func TestHTTPFileTransferDownloadTailRangeDoesNotMarkCompleted(t *testing.T) {
 	}
 
 	// Case 2: Multiple contiguous ranges covering [0, size) -> marks completed/succeeded.
-	trID2, tok2, opID2 := prepareReady()
+	trID2, tok2, opID2 := f.prepareReadyDownload(t, content)
 	for _, r := range []string{"bytes=0-7", "bytes=8-15"} {
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:27777/mcp/transfers/"+trID2+"/content", nil)
 		req.Header.Set("Authorization", "Transfer "+tok2)
@@ -1829,5 +1831,160 @@ func TestAgentUploadCompleteVsCancelAtomicWinner(t *testing.T) {
 	f.engine.ServeHTTP(replayRec, replayReq)
 	if replayRec.Code != http.StatusGone || !strings.Contains(replayRec.Body.String(), `"state":"cancelled"`) {
 		t.Fatalf("replay after cancelled transfer status=%d body=%s", replayRec.Code, replayRec.Body.String())
+	}
+}
+
+// Advance a simulated clock after each successful network write.
+type slowDownloadWriter struct {
+	*httptest.ResponseRecorder
+	now time.Time
+}
+
+func (w *slowDownloadWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(p)
+	w.now = w.now.Add(time.Minute)
+	pruneExpiredTransfers(w.now)
+	return n, err
+}
+
+func TestHTTPFileTransferContinuousDownloadOutlastsIdleTimeout(t *testing.T) {
+	f := setupTransferFixture(t, v2.MCPFileTransferVersion)
+	content := bytes.Repeat([]byte("a"), 10*mcpTransferCopyBufBytes)
+	id, token, _ := f.prepareReadyDownload(t, content)
+	w := &slowDownloadWriter{httptest.NewRecorder(), time.Now().UTC()}
+	mcpTransferNowFunc = func() time.Time { return w.now }
+	req := httptest.NewRequest(http.MethodGet, "/mcp/transfers/"+id+"/content", nil)
+	req.Header.Set("Authorization", "Transfer "+token)
+	f.engine.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !bytes.Equal(w.Body.Bytes(), content) {
+		t.Fatalf("status=%d received=%d want=%d", w.Code, w.Body.Len(), len(content))
+	}
+}
+
+func TestHTTPFileTransferServedDownloadsReleaseSlotsAndRetainBytes(t *testing.T) {
+	f := setupTransferFixture(t, v2.MCPFileTransferVersion)
+	var retained int64
+	for _, content := range [][]byte{[]byte("first"), nil, []byte("third")} {
+		id, token, opID := f.prepareReadyDownload(t, content)
+		req := httptest.NewRequest(http.MethodGet, "/mcp/transfers/"+id+"/content", nil)
+		req.Header.Set("Authorization", "Transfer "+token)
+		rec := httptest.NewRecorder()
+		f.engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), content) {
+			t.Fatalf("status=%d body=%q", rec.Code, rec.Body.String())
+		}
+		op, err := loadOperation(f.lease.ID, opID)
+		if err != nil || !operationSucceeded(op) || runningOperationCount(f.lease.ID) != 0 {
+			t.Fatalf("state=%s err=%v", op.State, err)
+		}
+		retained += int64(len(content))
+		if mcpTransferTotal != retained {
+			t.Fatalf("reserved=%d want %d", mcpTransferTotal, retained)
+		}
+	}
+	pruneExpiredTransfers(time.Now().UTC().Add(mcpTransferIdleTTL + time.Minute))
+	if mcpTransferTotal != 0 {
+		t.Fatalf("retained %d bytes after expiry", mcpTransferTotal)
+	}
+}
+
+func TestHTTPFileTransferCancelByOperation(t *testing.T) {
+	f := setupTransferFixture(t, v2.MCPFileTransferVersion)
+	id, token, opID := f.prepareReadyDownload(t, []byte("file"))
+	_, rpc := f.callMCPTool(t, "cancel_operation", map[string]any{"operation_id": opID})
+	result, bad := structuredToolPayload(t, rpc)
+	if bad || result["status"] != opCancelled {
+		t.Fatalf("cancel result: %v", result)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/mcp/transfers/"+id+"/content", nil)
+	req.Header.Set("Authorization", "Transfer "+token)
+	rec := httptest.NewRecorder()
+	f.engine.ServeHTTP(rec, req)
+	if rec.Code != http.StatusGone || mcpTransferTotal != 0 || runningOperationCount(f.lease.ID) != 0 {
+		t.Fatalf("status=%d reserved=%d", rec.Code, mcpTransferTotal)
+	}
+}
+
+func TestHTTPFileTransferRestartReleasesInterruptedOperations(t *testing.T) {
+	f := setupTransferFixture(t, v2.MCPFileTransferVersion)
+	_, _, opID := f.prepareReadyDownload(t, []byte("waiting"))
+	other, _, err := createOperation(f.lease, f.node.UUID, "exec", "", "", f.lease.ExpiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := InvalidateActiveLeases(); err != nil {
+		t.Fatal(err)
+	}
+	op, err := loadOperation(f.lease.ID, opID)
+	if err != nil || op.State != opUnknown || op.FinishedAt == nil {
+		t.Fatalf("transfer state=%s finished=%v err=%v", op.State, op.FinishedAt, err)
+	}
+	untouched, err := loadOperation(f.lease.ID, other.ID)
+	if err != nil || untouched.State != opAccepted || runningOperationCount(f.lease.ID) != 1 {
+		t.Fatalf("unrelated operation state=%s err=%v", untouched.State, err)
+	}
+	signalOperation(other.ID)
+}
+
+func TestCleanupTransferTempDirKeepsUnrelatedEntries(t *testing.T) {
+	f := setupTransferFixture(t, v2.MCPFileTransferVersion)
+	id, err := newID("tr_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, err := createTransferTempFile(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(f.tempDir, "other.part")
+	dir := filepath.Join(f.tempDir, "tr_"+strings.Repeat("b", 32)+".part")
+	if err := os.WriteFile(other, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := CleanupTransferTempDir(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(part); !os.IsNotExist(err) {
+		t.Fatalf("orphan still present: %v", err)
+	}
+	for _, path := range []string{other, dir} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestReadOutputPaginatesLateDownloadUntilExpiry(t *testing.T) {
+	f := setupTransferFixture(t, v2.MCPFullVersion)
+	op, _, err := createOperation(f.lease, f.node.UUID, "file.download.read", "", "", f.lease.ExpiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"ok":true,"data":{"content":"YWJj","bytes":3}}`
+	if !CompleteOperation(op.ID, f.node.UUID, v2.TaskResultParams{TaskID: op.ID, Result: raw, Status: v2.TaskResultStatusFinished}) {
+		t.Fatal("completion rejected")
+	}
+	args := map[string]any{"operation_id": op.ID, "max_bytes": 16}
+	var got string
+	for len(got) < len(raw) {
+		args["cursor"] = len(got)
+		_, rpc := f.callMCPTool(t, "read_output", args)
+		page, bad := structuredToolPayload(t, rpc)
+		text, _ := page["stdout"].(string)
+		if bad || text == "" {
+			t.Fatalf("empty page: %v", page)
+		}
+		got += text
+	}
+	if got != raw {
+		t.Fatalf("late output=%q", got)
+	}
+	pruneTransientOutputs(time.Now().UTC().Add(transientOutputTTL + time.Second))
+	_, rpc := f.callMCPTool(t, "read_output", args)
+	if _, bad := structuredToolPayload(t, rpc); !bad {
+		t.Fatal("expired body should require a fresh read")
 	}
 }

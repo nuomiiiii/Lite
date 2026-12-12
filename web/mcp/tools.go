@@ -405,7 +405,16 @@ func readOutputTool(lease models.MCPLease, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	chunk, next, truncated := outputSlice(op.Output, intArg(args, "cursor"), intArg(args, "max_bytes"))
+	output := op.Output
+	if op.ToolName == "file.download.read" && op.FinishedAt != nil {
+		if transient, truncated, ok := peekTransientOutput(op.ID); ok {
+			output = transient
+			op.Truncated = op.Truncated || truncated
+		} else if op.State == opSucceeded && downloadReadOmitted(output) {
+			return nil, errTool("download chunk is no longer available; read it again")
+		}
+	}
+	chunk, next, truncated := outputSlice(output, intArg(args, "cursor"), intArg(args, "max_bytes"))
 	return gin.H{
 		"operation_id": op.ID,
 		"stdout":       chunk,
@@ -422,6 +431,20 @@ func cancelOperationTool(lease models.MCPLease, operationID string) (any, error)
 		return nil, err
 	}
 	now := time.Now().UTC()
+	if op.ToolName == "file.transfer.upload" || op.ToolName == "file.transfer.download" {
+		if op.FinishedAt == nil {
+			tr := findTransferByOperationID(lease.ID, op.ID)
+			if tr == nil {
+				return nil, errTool("transfer not found")
+			}
+			tr.cancelByClient()
+			op, err = loadOperation(lease.ID, operationID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return gin.H{"operation_id": op.ID, "status": op.State, "accepted_at": now.Format(time.RFC3339)}, nil
+	}
 	_ = database().Model(&op).Updates(map[string]any{"state": opCancelRequested}).Error
 	agent_runtime.DispatchV2Event(op.AgentUUID, v2.MethodAgentMCPCancel, v2.MCPCancelParams{
 		OperationID: op.ID,

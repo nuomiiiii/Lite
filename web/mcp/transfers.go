@@ -86,40 +86,40 @@ type mcpTransfer struct {
 	mu   sync.Mutex
 	ioMu sync.Mutex
 
-	ID                string
-	LeaseID           string
-	OperationID       string
-	AgentUUID         string
-	Direction         string
-	Path              string
-	DeclaredSize      int64
-	ReservedBytes     int64
-	TransferredBytes  int64
-	LastChunkStart    int64
-	HasLastChunk      bool
-	Overwrite         bool
-	ExpectedSHA256    string
-	ActualSHA256      string
-	AllowURLToken     bool
-	ClientServed      bool
-	ServedIntervals   []byteInterval
-	ServedOverflow    bool
+	ID                  string
+	LeaseID             string
+	OperationID         string
+	AgentUUID           string
+	Direction           string
+	Path                string
+	DeclaredSize        int64
+	ReservedBytes       int64
+	TransferredBytes    int64
+	LastChunkStart      int64
+	HasLastChunk        bool
+	Overwrite           bool
+	ExpectedSHA256      string
+	ActualSHA256        string
+	AllowURLToken       bool
+	ClientServed        bool
+	ServedIntervals     []byteInterval
+	ServedOverflow      bool
 	CapabilityHash      string
 	AgentTicketHash     string
 	CompletedTicketHash string
 	State               string
-	Error             string
-	TempPath          string
-	CreatedAt         time.Time
-	ActivatedAt       time.Time
-	LastActivity      time.Time
-	ActivateExpiresAt time.Time
-	LeaseExpiresAt    time.Time
-	FinishedAt        time.Time
-	ActiveIO          int
-	CleanupPending    bool
-	ctx               context.Context
-	cancel            context.CancelFunc
+	Error               string
+	TempPath            string
+	CreatedAt           time.Time
+	ActivatedAt         time.Time
+	LastActivity        time.Time
+	ActivateExpiresAt   time.Time
+	LeaseExpiresAt      time.Time
+	FinishedAt          time.Time
+	ActiveIO            int
+	CleanupPending      bool
+	ctx                 context.Context
+	cancel              context.CancelFunc
 }
 
 type transferPublication struct {
@@ -215,7 +215,11 @@ func CleanupTransferTempDir() error {
 	}
 	var firstErr error
 	for _, entry := range entries {
-		if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil && firstErr == nil {
+		id, part := strings.CutSuffix(entry.Name(), ".part")
+		if !part || !entry.Type().IsRegular() || len(id) != len("tr_")+32 || !validTransferID(id) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(root, entry.Name())); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -706,6 +710,11 @@ func fileTransferCancelTool(lease models.MCPLease, transferID string) (any, erro
 	if tr == nil {
 		return nil, errTool("transfer not found")
 	}
+	tr.cancelByClient()
+	return tr.statusPayload(), nil
+}
+
+func (tr *mcpTransfer) cancelByClient() {
 	if !tr.isTerminal() {
 		agent_runtime.DispatchV2Event(tr.AgentUUID, v2.MethodAgentMCPCancel, v2.MCPCancelParams{
 			OperationID: tr.OperationID,
@@ -713,7 +722,6 @@ func fileTransferCancelTool(lease models.MCPLease, transferID string) (any, erro
 		})
 		terminateTransfer(tr, transferStateCancelled, "cancelled by client", opCancelled)
 	}
-	return tr.statusPayload(), nil
 }
 
 func (tr *mcpTransfer) isTerminal() bool {
@@ -768,7 +776,7 @@ func (tr *mcpTransfer) effectiveExpiryLocked() time.Time {
 }
 
 func (tr *mcpTransfer) recordServedRangeLocked(start, end, size int64) {
-	if size == 0 {
+	if size == 0 || (start == 0 && end >= size) {
 		tr.ClientServed = true
 		return
 	}
@@ -825,6 +833,9 @@ func (tr *mcpTransfer) auditSummaryLocked() string {
 	}
 	if tr.Error != "" {
 		summary["error"] = tr.Error
+	}
+	if tr.ClientServed {
+		summary["client_served"] = true
 	}
 	encoded, err := json.Marshal(summary)
 	if err != nil {
@@ -883,6 +894,14 @@ func effectiveTransferStorageCap(root string) int64 {
 	return capBytes
 }
 
+// Completed downloads stay available for Range retries. Their files still
+// count against the disk quota until cleanup.
+func (tr *mcpTransfer) occupiesTransferSlot() bool {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return !transferStateIsTerminal(tr.State) && !tr.ClientServed
+}
+
 func checkTransferQuotas(leaseID string, reserveBytes int64) error {
 	root := mcpTransferRootFunc()
 	if err := os.MkdirAll(root, 0o700); err != nil {
@@ -898,7 +917,7 @@ func checkTransferQuotas(leaseID string, reserveBytes int64) error {
 		if tr.LeaseID != leaseID {
 			continue
 		}
-		if !tr.isTerminal() {
+		if tr.occupiesTransferSlot() {
 			leaseActive++
 		}
 	}
@@ -920,7 +939,7 @@ func registerTransfer(tr *mcpTransfer) error {
 
 	leaseActive := 0
 	for _, existing := range mcpTransfers {
-		if existing.LeaseID == tr.LeaseID && !existing.isTerminal() {
+		if existing.LeaseID == tr.LeaseID && existing.occupiesTransferSlot() {
 			leaseActive++
 		}
 	}
@@ -1635,31 +1654,59 @@ func handleClientTransferDownload(c *gin.Context, transferID string) {
 	c.Header("Content-Length", strconv.FormatInt(length, 10))
 	c.Status(statusCode)
 	if length == 0 {
-		tr.mu.Lock()
-		if !tr.CleanupPending && !transferStateIsTerminal(tr.State) {
-			tr.recordServedRangeLocked(0, 0, size)
-			tr.LastActivity = mcpTransferNowFunc()
-		}
-		tr.mu.Unlock()
+		tr.finishDownloadRange(0, 0, size)
 		return
 	}
 
-	section := io.NewSectionReader(file, start, length)
-	reader := &contextReader{
-		ctx: tr.ctx,
-		req: c.Request.Context(),
-		r:   section,
+	reader := &contextReader{ctx: tr.ctx, req: c.Request.Context(), r: io.NewSectionReader(file, start, length)}
+	dst := &downloadProgressWriter{Writer: c.Writer, transfer: tr, lastUpdate: now}
+	written, copyErr := io.CopyBuffer(dst, reader, make([]byte, mcpTransferCopyBufBytes))
+	if copyErr == nil && written == length {
+		tr.finishDownloadRange(start, start+written, size)
 	}
-	buf := make([]byte, mcpTransferCopyBufBytes)
-	written, copyErr := io.CopyBuffer(c.Writer, reader, buf)
-	tr.mu.Lock()
-	if !tr.CleanupPending && !transferStateIsTerminal(tr.State) {
-		if copyErr == nil && written == length {
-			tr.recordServedRangeLocked(start, start+written, size)
+}
+
+// A single GET can outlast the idle timeout. Only successful writes extend it.
+type downloadProgressWriter struct {
+	io.Writer
+	transfer   *mcpTransfer
+	lastUpdate time.Time
+}
+
+func (w *downloadProgressWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if n > 0 {
+		now := mcpTransferNowFunc()
+		if now.Sub(w.lastUpdate) >= 5*time.Second {
+			w.lastUpdate = now
+			tr := w.transfer
+			tr.mu.Lock()
+			if tr.State == transferStateReady && now.After(tr.LastActivity) {
+				tr.LastActivity = now
+			}
+			tr.mu.Unlock()
 		}
-		tr.LastActivity = mcpTransferNowFunc()
 	}
+	return n, err
+}
+
+func (tr *mcpTransfer) finishDownloadRange(start, end, size int64) {
+	tr.mu.Lock()
+	if tr.State != transferStateReady {
+		tr.mu.Unlock()
+		return
+	}
+	now := mcpTransferNowFunc()
+	tr.LastActivity = now
+	wasServed := tr.ClientServed
+	tr.recordServedRangeLocked(start, end, size)
+	if wasServed || !tr.ClientServed {
+		tr.mu.Unlock()
+		return
+	}
+	summary := tr.auditSummaryLocked()
 	tr.mu.Unlock()
+	updateTransferOperationTerminal(tr.OperationID, opSucceeded, 0, summary, now)
 }
 
 // --- Agent <-> Lite HTTP Data Plane ---

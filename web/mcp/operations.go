@@ -44,6 +44,30 @@ func storeTransientOutput(opID, output string, truncated bool, now time.Time) {
 	opTransientMu.Unlock()
 }
 
+func peekTransientOutput(opID string) (string, bool, bool) {
+	opTransientMu.Lock()
+	entry, ok := opTransientOutput[opID]
+	opTransientMu.Unlock()
+	if !ok || time.Now().UTC().After(entry.expiresAt) {
+		return "", false, false
+	}
+	return entry.output, entry.truncated, true
+}
+
+func downloadReadOmitted(raw string) bool {
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return false
+	}
+	if payload["content_omitted"] == true || payload["omitted"] == true {
+		return true
+	}
+	if nested, ok := payload["data"].(map[string]any); ok && nested["content_omitted"] == true {
+		return true
+	}
+	return false
+}
+
 func takeTransientOutput(opID string) (string, bool, bool) {
 	opTransientMu.Lock()
 	entry, ok := opTransientOutput[opID]
@@ -244,7 +268,7 @@ func CompleteOperation(taskID, agentUUID string, params v2.TaskResultParams) boo
 			raw = raw[:maxTransientOutputBytes]
 			truncated = true
 		}
-		storeTransientOutput(op.ID, raw, truncated, now)
+		storeTransientOutput(op.ID, raw, truncated, time.Now().UTC())
 		if truncated {
 			output = `{"omitted":true,"truncated":true}`
 		} else {

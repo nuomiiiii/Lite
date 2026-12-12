@@ -74,7 +74,13 @@ func init() {
 }
 
 func InvalidateActiveLeases() error {
-	return errors.Join(normalizeLongTermFlags(database()), revokeActiveLeases("", "", reasonRestart))
+	// Transfer sessions and their temporary files do not survive a restart,
+	// even for grants that remain active. A remote commit may have occurred.
+	db := database()
+	interrupted := db.Model(&models.MCPOperation{}).
+		Where("tool_name IN ? AND finished_at IS NULL AND state IN ?", []string{"file.transfer.upload", "file.transfer.download"}, []string{opAccepted, opRunning, opCancelRequested}).
+		Updates(map[string]any{"state": opUnknown, "finished_at": time.Now().UTC(), "exit_code": -1, "output": "file transfer interrupted by server restart"})
+	return errors.Join(interrupted.Error, normalizeLongTermFlags(db), revokeActiveLeases("", "", reasonRestart))
 }
 
 func RevokeUser(userUUID string) {
