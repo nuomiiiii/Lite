@@ -325,6 +325,7 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 				v2.MethodAgentExec,
 				v2.MethodAgentMCPExec,
 				v2.MethodAgentMCPFile,
+				v2.MethodAgentMCPTransfer,
 				v2.MethodAgentMCPCancel,
 				v2.MethodAgentMCPRenew,
 				v2.MethodAgentMCPRevoke,

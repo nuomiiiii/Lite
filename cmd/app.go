@@ -734,6 +734,9 @@ func (a *App) BuildRouter() error {
 	if err := upload.DefaultStore.CleanupAll(); err != nil {
 		logger.Errorf("upload", "Failed to clean interrupted uploads: %v", err)
 	}
+	if err := mcp.CleanupTransferTempDir(); err != nil {
+		logger.Errorf("mcp", "Failed to clean interrupted MCP file transfers: %v", err)
+	}
 	r := gin.New()
 	r.Use(logger.GinLogger())
 	r.Use(logger.GinRecovery())
