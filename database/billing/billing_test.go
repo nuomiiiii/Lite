@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -548,6 +549,37 @@ func TestOverviewTrendUsesCurrentYearMonths(t *testing.T) {
 		"2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-06",
 		"2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12",
 	}, periods)
+}
+
+type hostRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f hostRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRefreshFXUsesFallbackWhenDefaultEndpointFails(t *testing.T) {
+	db := billingTestDB(t)
+	var hosts []string
+	client := &http.Client{Transport: hostRoundTripper(func(r *http.Request) (*http.Response, error) {
+		hosts = append(hosts, r.URL.Host)
+		if r.URL.Host == "api.frankfurter.app" {
+			return nil, fmt.Errorf("connection refused")
+		}
+		body := `{"amount":1,"base":"USD","date":"2026-09-01","rates":{"CAD":1.35,"CNY":7.2,"EUR":0.9,"GBP":0.75,"HKD":7.8}}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
+	})}
+
+	snapshot, err := RefreshFX(context.Background(), db, client, "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"api.frankfurter.app", "allratestoday.com"}, hosts)
+	assert.Equal(t, FallbackFXProvider, snapshot.Provider)
+	_, rates, err := LatestFXSnapshot(db)
+	require.NoError(t, err)
+	assert.Equal(t, "7.2", rates["CNY"])
+
+	// An explicit endpoint is used as configured, without the fallback.
+	hosts = nil
+	_, err = RefreshFX(context.Background(), db, client, "https://api.frankfurter.app/latest?from=USD")
+	assert.Error(t, err)
+	assert.Equal(t, []string{"api.frankfurter.app"}, hosts)
 }
 
 func TestBackfillStampsCurrentFXForMigratedVersions(t *testing.T) {
