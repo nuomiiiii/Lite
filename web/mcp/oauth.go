@@ -13,8 +13,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/nuomiiiii/lite/database/models"
+	"github.com/nuomiiiii/lite/pkg/config"
 	"github.com/nuomiiiii/lite/web/api"
 	"github.com/nuomiiiii/lite/web/api/remote"
+	"github.com/nuomiiiii/lite/web/security"
 	"gorm.io/gorm"
 )
 
@@ -67,7 +69,7 @@ func registerPublicRoutes(r gin.IRouter) {
 	g.Any("/oauth", rejectPublicMCP)
 	g.Any("/oauth/*path", dispatchOAuth)
 	g.Any("/mcp", serveMCP)
-	g.Any("/mcp/*path", rejectPublicMCP)
+	g.Any("/mcp/*path", dispatchMCPSubpath)
 }
 
 func dispatchOAuth(c *gin.Context) {
@@ -941,9 +943,69 @@ func issueAuthorizationCode(lease models.MCPLease, req models.MCPAuthorizationRe
 	return plain, nil
 }
 
-func applyMCORS(c *gin.Context) {
+func mcpOriginAllowed(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
 	origin := strings.TrimSpace(c.GetHeader("Origin"))
 	if origin == "" {
+		return true
+	}
+	if strings.EqualFold(origin, "null") {
+		return false
+	}
+	if security.RemoteOriginAllowed(c.Request) {
+		return true
+	}
+	allowed, err := config.GetAs[string](config.CorsAllowedOriginsKey, "")
+	if err != nil || strings.TrimSpace(allowed) == "" {
+		return false
+	}
+	return explicitMCPOriginAllowed(origin, allowed)
+}
+
+func explicitMCPOriginAllowed(origin, rawAllowlist string) bool {
+	parsedOrigin, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || parsedOrigin.Scheme == "" || parsedOrigin.Host == "" {
+		return false
+	}
+	normOrigin := strings.ToLower(parsedOrigin.Scheme) + "://" + strings.ToLower(parsedOrigin.Host)
+	originHost := strings.ToLower(parsedOrigin.Host)
+	for _, entry := range security.SplitAllowlist(rawAllowlist) {
+		if entry == "*" {
+			continue
+		}
+		if strings.Contains(entry, "://") {
+			parsedEntry, err := url.Parse(entry)
+			if err != nil || parsedEntry.Scheme == "" || parsedEntry.Host == "" {
+				continue
+			}
+			normEntry := strings.ToLower(parsedEntry.Scheme) + "://" + strings.ToLower(parsedEntry.Host)
+			if normEntry == normOrigin {
+				return true
+			}
+			continue
+		}
+		if strings.EqualFold(entry, originHost) {
+			return true
+		}
+	}
+	return false
+}
+
+func requireAllowedMCPOrigin(c *gin.Context) bool {
+	if mcpOriginAllowed(c) {
+		return true
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusForbidden, gin.H{"error": "invalid_origin", "error_description": "origin is not allowed"})
+	c.Abort()
+	return false
+}
+
+func applyMCORS(c *gin.Context) {
+	origin := strings.TrimSpace(c.GetHeader("Origin"))
+	if origin == "" || !mcpOriginAllowed(c) {
 		return
 	}
 	c.Header("Access-Control-Allow-Origin", origin)
@@ -956,6 +1018,9 @@ func applyMCORS(c *gin.Context) {
 
 func handleMCORS(c *gin.Context) {
 	if abortIfMCPDisabled(c) {
+		return
+	}
+	if !requireAllowedMCPOrigin(c) {
 		return
 	}
 	applyMCORS(c)
@@ -1023,6 +1088,9 @@ func siteAPIKey(c *gin.Context) bool {
 
 func handleMCPGet(c *gin.Context) {
 	if abortIfMCPDisabled(c) {
+		return
+	}
+	if !requireAllowedMCPOrigin(c) {
 		return
 	}
 	plain := bearerToken(c)

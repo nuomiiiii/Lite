@@ -145,7 +145,7 @@ func eventTTL(method string, params any) time.Duration {
 		ttl = 2 * time.Minute
 	case v2.MethodAgentRemote:
 		ttl = pendingRemoteEventTTL
-	case v2.MethodAgentMCPExec, v2.MethodAgentMCPFile:
+	case v2.MethodAgentMCPExec, v2.MethodAgentMCPFile, v2.MethodAgentMCPTransfer:
 		if until := mcpParamsDeadline(params); !until.IsZero() {
 			remain := time.Until(until)
 			if remain < time.Second {
@@ -171,6 +171,13 @@ func mcpParamsDeadline(params any) time.Time {
 	case v2.MCPFileParams:
 		return earliestMCPTime(typed.OperationDeadline, typed.ExpiresAt, typed.ExecutionLeaseDeadline)
 	case *v2.MCPFileParams:
+		if typed == nil {
+			return time.Time{}
+		}
+		return earliestMCPTime(typed.OperationDeadline, typed.ExpiresAt, typed.ExecutionLeaseDeadline)
+	case v2.MCPTransferParams:
+		return earliestMCPTime(typed.OperationDeadline, typed.ExpiresAt, typed.ExecutionLeaseDeadline)
+	case *v2.MCPTransferParams:
 		if typed == nil {
 			return time.Time{}
 		}
@@ -367,7 +374,7 @@ func handleExpiredV2Events(uuid string, events []v2.Event) {
 		return
 	}
 	for _, event := range events {
-		if event.Method != v2.MethodAgentExec && event.Method != v2.MethodAgentMCPExec && event.Method != v2.MethodAgentMCPFile {
+		if event.Method != v2.MethodAgentExec && event.Method != v2.MethodAgentMCPExec && event.Method != v2.MethodAgentMCPFile && event.Method != v2.MethodAgentMCPTransfer {
 			continue
 		}
 		if event.Method == v2.MethodAgentExec && event.HandedOff {
@@ -490,22 +497,46 @@ func MCPTaskID(event v2.Event) string {
 			return p.TaskID
 		}
 		return p.OperationID
+	case v2.MCPTransferParams:
+		if p.TaskID != "" {
+			return p.TaskID
+		}
+		return p.OperationID
+	case *v2.MCPTransferParams:
+		if p == nil {
+			return ""
+		}
+		if p.TaskID != "" {
+			return p.TaskID
+		}
+		return p.OperationID
 	}
 	var exec v2.MCPExecParams
 	if err := bindV2EventParams(event.Params, &exec); err == nil {
 		if exec.TaskID != "" {
 			return exec.TaskID
 		}
-		return exec.OperationID
+		if exec.OperationID != "" {
+			return exec.OperationID
+		}
 	}
 	var file v2.MCPFileParams
-	if err := bindV2EventParams(event.Params, &file); err != nil {
+	if err := bindV2EventParams(event.Params, &file); err == nil {
+		if file.TaskID != "" {
+			return file.TaskID
+		}
+		if file.OperationID != "" {
+			return file.OperationID
+		}
+	}
+	var transfer v2.MCPTransferParams
+	if err := bindV2EventParams(event.Params, &transfer); err != nil {
 		return ""
 	}
-	if file.TaskID != "" {
-		return file.TaskID
+	if transfer.TaskID != "" {
+		return transfer.TaskID
 	}
-	return file.OperationID
+	return transfer.OperationID
 }
 
 func MCPEventLeaseID(event v2.Event) string {
@@ -538,11 +569,25 @@ func MCPEventLeaseID(event v2.Event) string {
 		if bindV2EventParams(event.Params, &params) == nil {
 			return params.LeaseID
 		}
+	case v2.MethodAgentMCPTransfer:
+		switch p := event.Params.(type) {
+		case v2.MCPTransferParams:
+			return p.LeaseID
+		case *v2.MCPTransferParams:
+			if p != nil {
+				return p.LeaseID
+			}
+			return ""
+		}
+		var params v2.MCPTransferParams
+		if bindV2EventParams(event.Params, &params) == nil {
+			return params.LeaseID
+		}
 	}
 	return ""
 }
 
-// RemoveMCPWorkEventsByLeaseID drops undelivered exec/file work for one grant.
+// RemoveMCPWorkEventsByLeaseID drops undelivered exec/file/transfer work for one grant.
 // Cancel/renew/revoke stay so an in-progress interrupt can still reach the Agent.
 func RemoveMCPWorkEventsByLeaseID(leaseID string) []RemovedV2Event {
 	if leaseID == "" {
@@ -557,7 +602,7 @@ func RemoveMCPWorkEventsByLeaseID(leaseID string) []RemovedV2Event {
 		}
 		filtered := q.events[:0]
 		for _, event := range q.events {
-			if (event.Method == v2.MethodAgentMCPExec || event.Method == v2.MethodAgentMCPFile) && MCPEventLeaseID(event) == leaseID {
+			if (event.Method == v2.MethodAgentMCPExec || event.Method == v2.MethodAgentMCPFile || event.Method == v2.MethodAgentMCPTransfer) && MCPEventLeaseID(event) == leaseID {
 				removed = append(removed, RemovedV2Event{UUID: uuid, Event: event})
 				continue
 			}
@@ -622,7 +667,7 @@ func RemoveV2EventsByTaskID(uuid, taskID string) {
 		switch event.Method {
 		case v2.MethodAgentExec:
 			id = ExecTaskID(event)
-		case v2.MethodAgentMCPExec, v2.MethodAgentMCPFile:
+		case v2.MethodAgentMCPExec, v2.MethodAgentMCPFile, v2.MethodAgentMCPTransfer:
 			id = MCPTaskID(event)
 		}
 		if id == taskID {
