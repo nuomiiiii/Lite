@@ -20,7 +20,11 @@ import (
 const (
 	DefaultFXEndpoint = "https://api.frankfurter.app/latest?from=USD"
 	FXProvider        = "frankfurter"
-	maxFXBodyBytes    = 1 << 20
+	// FallbackFXEndpoint serves the same Frankfurter response shape from another
+	// host. It is only tried when the default endpoint fails.
+	FallbackFXEndpoint = "https://allratestoday.com/api/compat/frankfurter/latest?from=USD"
+	FallbackFXProvider = "allratestoday"
+	maxFXBodyBytes     = 1 << 20
 )
 
 // RequiredFXCurrencies are stored on every snapshot. Display is only CNY or USD,
@@ -84,12 +88,48 @@ func FXStatus(snapshot *models.BillingFXSnapshot, now time.Time) FXState {
 }
 
 func RefreshFX(ctx context.Context, db *gorm.DB, httpClient *http.Client, endpoint string) (*models.BillingFXSnapshot, error) {
-	if endpoint == "" {
-		endpoint = DefaultFXEndpoint
-	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 5 * time.Second}
 	}
+	provider := FXProvider
+	var rates map[string]string
+	var err error
+	if endpoint == "" {
+		rates, err = fetchFXRates(ctx, httpClient, DefaultFXEndpoint)
+		if err != nil {
+			fallbackRates, fallbackErr := fetchFXRates(ctx, httpClient, FallbackFXEndpoint)
+			if fallbackErr != nil {
+				return nil, fmt.Errorf("%w (fallback: %v)", err, fallbackErr)
+			}
+			rates, err, provider = fallbackRates, nil, FallbackFXProvider
+		}
+	} else {
+		rates, err = fetchFXRates(ctx, httpClient, endpoint)
+	}
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(rates)
+	if err != nil {
+		return nil, fmt.Errorf("encode reference rates: %w", err)
+	}
+	now := time.Now().UTC()
+	snapshot := models.BillingFXSnapshot{
+		Provider:     provider,
+		BaseCurrency: "USD",
+		RatesJSON:    string(encoded),
+		FetchedAt:    now,
+	}
+	if err := db.Create(&snapshot).Error; err != nil {
+		return nil, fmt.Errorf("save reference rates: %w", err)
+	}
+	if err := BackfillPriceVersionFX(db); err != nil {
+		return &snapshot, fmt.Errorf("backfill billing FX after refresh: %w", err)
+	}
+	return &snapshot, nil
+}
+
+func fetchFXRates(ctx context.Context, httpClient *http.Client, endpoint string) (map[string]string, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -111,28 +151,7 @@ func RefreshFX(ctx context.Context, db *gorm.DB, httpClient *http.Client, endpoi
 	if len(body) > maxFXBodyBytes {
 		return nil, fmt.Errorf("reference-rate response exceeds 1 MB")
 	}
-	rates, err := parseFXResponse(body)
-	if err != nil {
-		return nil, err
-	}
-	encoded, err := json.Marshal(rates)
-	if err != nil {
-		return nil, fmt.Errorf("encode reference rates: %w", err)
-	}
-	now := time.Now().UTC()
-	snapshot := models.BillingFXSnapshot{
-		Provider:     FXProvider,
-		BaseCurrency: "USD",
-		RatesJSON:    string(encoded),
-		FetchedAt:    now,
-	}
-	if err := db.Create(&snapshot).Error; err != nil {
-		return nil, fmt.Errorf("save reference rates: %w", err)
-	}
-	if err := BackfillPriceVersionFX(db); err != nil {
-		return &snapshot, fmt.Errorf("backfill billing FX after refresh: %w", err)
-	}
-	return &snapshot, nil
+	return parseFXResponse(body)
 }
 
 // ApplyUpgradeFX locks the current rate onto any price version that never had one.
