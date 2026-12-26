@@ -249,6 +249,8 @@ func displayValue(lang int, setting, raw string) string {
 			return "geojs.io"
 		case "ipinfo":
 			return "ipinfo.io"
+		case "ip2location":
+			return "IP2Location.io"
 		}
 	case "session_ttl_seconds":
 		if formatted := formatTTL(lang, raw); formatted != "" {

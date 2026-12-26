@@ -30,6 +30,11 @@ func TestIpInfo(t *testing.T) {
 	geoip.CurrentProvider, _ = geoip.NewIPInfoService()
 	testIpAddr(t)
 }
+
+func TestIP2Location(t *testing.T) {
+	geoip.CurrentProvider, _ = geoip.NewIP2LocationService()
+	testIpAddr(t)
+}
 func testIpAddr(t *testing.T) {
 	// IPv4
 	ipaddr := "8.8.8.8"
