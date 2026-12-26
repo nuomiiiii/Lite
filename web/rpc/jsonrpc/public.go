@@ -14,10 +14,12 @@ import (
 	"github.com/nuomiiiii/lite/database/records"
 	"github.com/nuomiiiii/lite/database/tasks"
 	"github.com/nuomiiiii/lite/database/trafficledger"
+	"github.com/nuomiiiii/lite/pkg/config"
 	"github.com/nuomiiiii/lite/pkg/rpc"
 	"github.com/nuomiiiii/lite/pkg/selfupdate"
 	"github.com/nuomiiiii/lite/utils"
 	agent_runtime "github.com/nuomiiiii/lite/web/agent"
+	"github.com/nuomiiiii/lite/web/visibility"
 )
 
 // public.go
@@ -56,10 +58,14 @@ func publicGetNodesInformation(ctx context.Context, _ *rpc.JsonRpcRequest) (any,
 	}
 	applyThemeTrafficCompatibility(clientList)
 	isLogin := isLoginFromCtx(ctx)
+	v := config.EffectiveVisibility(isLogin)
 	j := 0
 	for i := 0; i < len(clientList); i++ {
 		if clientList[i].Hidden && !isLogin {
 			continue
+		}
+		if !isLogin {
+			clientList[i].PublicRemark = visibility.SanitizeNote(v, clientList[i].PublicRemark)
 		}
 		clientList[i].IPv4 = ""
 		clientList[i].IPv6 = ""
@@ -70,7 +76,7 @@ func publicGetNodesInformation(ctx context.Context, _ *rpc.JsonRpcRequest) (any,
 		j++
 	}
 	clientList = clientList[:j]
-	return rpcClientsWithoutMCP(clientList), nil
+	return visibility.Nodes(v, rpcClientsWithoutMCP(clientList))
 }
 
 func publicGetPublicSettings(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -82,6 +88,8 @@ func publicGetPublicSettings(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *
 	if meta := rpc.MetaFromContext(ctx); meta != nil && meta.TempShareValid {
 		p["private_site"] = false
 	}
+	p["is_admin"] = isLoginFromCtx(ctx)
+	p["visibility"] = config.EffectiveVisibility(isLoginFromCtx(ctx))
 	return p, nil
 }
 
@@ -142,7 +150,7 @@ func publicGetClientRecentRecords(ctx context.Context, req *rpc.JsonRpcRequest) 
 			reports[index].Network.TotalDown = trafficledger.ShiftCumulativeCounter(reports[index].Network.TotalDown, newestDown, usage.Down)
 		}
 	}
-	return reports, nil
+	return visibility.Records(config.EffectiveVisibility(isLoginFromCtx(ctx)), reports)
 }
 
 // isHiddenClient 查询指定 uuid 是否为隐藏节点。
@@ -213,7 +221,8 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 			"load_type": params.LoadType,
 		}
 	}
-	if params.LoadType == "" || params.LoadType == "all" || params.LoadType == "gpu" {
+	v := config.EffectiveVisibility(isLogin)
+	if v.Hardware && v.Load && (params.LoadType == "" || params.LoadType == "all" || params.LoadType == "gpu") {
 		gpuRecords, err := records.GetGPURecordsByClientAndTime(params.UUID, now.Add(-time.Duration(hoursInt)*time.Hour), now)
 		if err == nil && len(gpuRecords) > 0 {
 			gpuDevices := make(map[string]any)
@@ -237,7 +246,7 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 			response["has_gpu_data"] = false
 		}
 	}
-	return response, nil
+	return visibility.Records(v, response)
 }
 
 func publicGetPublicPingTasks(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -270,6 +279,9 @@ func publicGetPublicPingTasks(_ context.Context, _ *rpc.JsonRpcRequest) (any, *r
 }
 
 func publicGetPublicReturnRoutes(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	if !config.EffectiveVisibility(isLoginFromCtx(ctx)).ReturnRoute {
+		return []tasks.PublicReturnRoute{}, nil
+	}
 	out, err := tasks.ListPublicReturnRoutes(isLoginFromCtx(ctx))
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)

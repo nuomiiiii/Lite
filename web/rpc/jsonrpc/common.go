@@ -22,6 +22,7 @@ import (
 	v2 "github.com/nuomiiiii/lite/protocol/v2"
 	"github.com/nuomiiiii/lite/utils"
 	agent_runtime "github.com/nuomiiiii/lite/web/agent"
+	"github.com/nuomiiiii/lite/web/visibility"
 
 	cache "github.com/patrickmn/go-cache"
 	"golang.org/x/sync/singleflight"
@@ -250,26 +251,34 @@ func getNodes(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcEr
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", err.Error())
 	}
 	isAdmin := isLoginFromCtx(ctx)
-	sendIPAddrToGuest, _ := config.GetAs[bool](config.SendIpAddrToGuestKey)
-	nodes := presentThemeNodes(cinfo, isAdmin, sendIPAddrToGuest)
-	if remaining, err := billing.RemainingByClient(ctx, dbcore.GetDBInstance(), time.Now().UTC()); err == nil {
-		applyThemeRemainingValues(nodes, remaining)
+	v := config.EffectiveVisibility(isAdmin)
+	nodes := presentThemeNodes(cinfo, isAdmin, v.IP)
+	if !isAdmin {
+		for i := range nodes {
+			nodes[i].PublicRemark = visibility.SanitizeNote(v, nodes[i].PublicRemark)
+		}
+	}
+	if v.Price && v.Expiry {
+		if remaining, err := billing.RemainingByClient(ctx, dbcore.GetDBInstance(), time.Now().UTC()); err == nil {
+			applyThemeRemainingValues(nodes, remaining)
+		}
 	}
 	if params.UUID != "" {
 		node, ok := themeNodeByUUID(nodes, params.UUID)
 		if !ok {
 			return nil, rpc.MakeError(rpc.InvalidParams, "Node not found", params.UUID)
 		}
-		return node, nil
+		return visibility.Nodes(v, node)
 	}
-	return themeNodeMap(nodes), nil
+	return visibility.Nodes(v, themeNodeMap(nodes))
 }
 
-func getPublicInfo(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+func getPublicInfo(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	info, err := database.GetPublicInfo()
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to get public info", err.Error())
 	}
+	info["visibility"] = config.EffectiveVisibility(isLoginFromCtx(ctx))
 	return info, nil
 }
 
@@ -435,10 +444,11 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		respMap[uuid] = rl
 	}
 
+	v := config.EffectiveVisibility(isLoginFromCtx(ctx))
 	// 选择逻辑
 	if params.UUID != "" { // 单个
 		appendOne(params.UUID, latest[params.UUID])
-		return respMap[params.UUID], nil
+		return visibility.Records(v, respMap[params.UUID])
 	}
 	selected := map[string]bool{}
 	if len(params.UUIDs) > 0 {
@@ -450,12 +460,12 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 				appendOne(uuid, rep)
 			}
 		}
-		return respMap, nil
+		return visibility.Records(v, respMap)
 	}
 	for uuid, rep := range latest {
 		appendOne(uuid, rep)
 	}
-	return respMap, nil
+	return visibility.Records(v, respMap)
 }
 
 func getMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -624,7 +634,7 @@ func getNodeRecentStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rp
 		resp.Records = append(resp.Records, fr)
 	}
 	resp.Count = len(resp.Records)
-	return resp, nil
+	return visibility.Records(config.EffectiveVisibility(isLogin), resp)
 }
 
 func calibratedUsageForClient(ctx context.Context, uuid string) (trafficledger.Usage, bool) {

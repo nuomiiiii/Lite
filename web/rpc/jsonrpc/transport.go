@@ -112,6 +112,13 @@ func serveWebSocket(c *gin.Context) {
 			conn.WriteJSON(jerr.ResponseWithID(req.ID))
 			continue
 		}
+		if !api.WebSocketPrincipalValid(c, meta.Principal) {
+			return
+		}
+		if meta.Principal.Type == rpc.PrincipalAnonymous && meta.TempShareValid {
+			// Dispatch applies the current private-site policy for this method.
+			meta.TempShareValid = hasTempShareAccess(c)
+		}
 		// 同步写：SafeConn 内部有锁，串行写避免响应乱序与并发竞态。
 		conn.WriteJSON(dispatchWithSensitive(context.Background(), c, meta, &req))
 	}

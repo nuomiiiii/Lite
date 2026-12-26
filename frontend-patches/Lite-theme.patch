@@ -1,0 +1,851 @@
+diff --git a/index.html b/index.html
+index b47b200..0298919 100644
+--- a/index.html
++++ b/index.html
+@@ -1,6 +1,7 @@
+ <!doctype html>
+ <html>
+   <head>
++    <meta name="lite-guest-visibility" content="1" />
+     <script>
+       // 在页面渲染前就执行主题初始化
+       try {
+diff --git a/src/components/PrivateSiteBootstrap.tsx b/src/components/PrivateSiteBootstrap.tsx
+index 3040b8f..9085c82 100644
+--- a/src/components/PrivateSiteBootstrap.tsx
++++ b/src/components/PrivateSiteBootstrap.tsx
+@@ -17,7 +17,8 @@ export default function PrivateSiteBootstrap({ children }: { children: React.Rea
+     queryKey: ["setting"],
+     queryFn: () => fetchSetting(),
+     refetchOnMount: true,
+-    refetchOnWindowFocus: false,
++    refetchOnWindowFocus: "always",
++    refetchInterval: 5000,
+     staleTime: 60_000,
+     retry: (failureCount, queryError) => !isRpcAuthLossError(queryError) && failureCount < 1,
+   })
+diff --git a/src/components/ServerCard.tsx b/src/components/ServerCard.tsx
+index ff996b1..42d78fc 100644
+--- a/src/components/ServerCard.tsx
++++ b/src/components/ServerCard.tsx
+@@ -1,3 +1,4 @@
++import { visible } from "@/lib/live-status-cache"
+ import ServerFlag from "@/components/ServerFlag"
+ import ServerLatencySummary from "@/components/ServerLatencySummary"
+ import TrafficBar from "@/components/TrafficBar"
+@@ -29,8 +30,8 @@ function resourceFill(percent: number, swatch: string) {
+   return swatch
+ }
+
+-function ResourceMetric({ label, value, unit, percent, swatch }: { label: string; value: string; unit?: string; percent: number; swatch: string }) {
+-  const width = Math.min(100, Math.max(0, percent))
++function ResourceMetric({ label, value, unit, percent, swatch }: { label: string; value: string; unit?: string; percent?: number; swatch: string }) {
++  const width = Math.min(100, Math.max(0, percent ?? 0))
+   return (
+     <div>
+       <div className="lite-server-card__metric-label">
+@@ -40,9 +41,9 @@ function ResourceMetric({ label, value, unit, percent, swatch }: { label: string
+           {unit ? <small>{unit}</small> : null}
+         </b>
+       </div>
+-      <div className="lite-server-card__meter" aria-hidden="true">
++      {percent !== undefined && <div className="lite-server-card__meter" aria-hidden="true">
+         <span style={{ width: `${width}%`, background: resourceFill(percent, swatch) }} />
+-      </div>
++      </div>}
+     </div>
+   )
+ }
+@@ -80,9 +81,9 @@ export default function ServerCard({
+   const systemName = info.platform.includes("Windows") ? "Windows" : GetOsName(info.platform)
+   const trafficUsed = calcTrafficUsed(info.net_out_transfer, info.net_in_transfer, info.traffic_limit_type)
+   const bandwidth = serverBandwidthLabel(serverInfo.bandwidth)
+-  const showBandwidth = readShowServerBandwidth() && Boolean(bandwidth)
++  const showBandwidth = visible.bandwidth && readShowServerBandwidth() && Boolean(bandwidth)
+   const showTags = parseCardTags({ tags: serverInfo.tags, extra: parsedData?.planDataMod?.extra }).length > 0
+-  const showTraffic = info.traffic_limit > 0
++  const showTraffic = visible.traffic && info.traffic_limit > 0
+   const showFooter = Boolean(parsedData?.billingDataMod || showTags || showBandwidth)
+   const showProbeWindow = shouldShowHomeProbeWindow(latencySummaries?.length ?? 0, readHideEmptyProbeWindow())
+   const openDetail = () => {
+@@ -111,36 +112,36 @@ export default function ServerCard({
+             <ServerFlag country_code={info.country_code} className="h-[18px] w-[26px] rounded-[3px]" />
+             <span className="min-w-0 flex-1">
+               <strong className="lite-server-card__name block truncate" title={info.name}>{info.name}</strong>
+-              <span className="lite-server-card__subtitle block truncate">
++              {visible.hardware && <span className="lite-server-card__subtitle block truncate">
+                 {systemName} · {info.arch || "--"}
+-              </span>
++              </span>}
+             </span>
+             <span className={cn("lite-server-card__status inline-flex shrink-0 items-center gap-1.5 self-start", info.online ? "lite-server-card__status--online" : "lite-server-card__status--offline")}>
+               <i className={cn("size-[5px] rounded-full", info.online ? "bg-[var(--card-green)]" : "bg-[var(--card-danger)]")} />
+               {info.online ? t("online") : t("offline")}
+             </span>
+           </div>
+-          <div className="lite-server-card__rates">
++          {(visible.load || visible.traffic) && <div className="lite-server-card__rates">
+             <div className="min-w-0">
+               <span className="lite-server-card__rate-label lite-server-card__rate-label--up"><span>↑</span>{t("serverCard.upload")}</span>
+-              <SpeedValue text={formatSpeed(info.up)} />
+-              <span className="lite-server-card__rate-total block truncate tabular-nums">{t("serverCard.cumulative")} {formatBytes(info.net_out_transfer)}</span>
++              {visible.load && <SpeedValue text={formatSpeed(info.up)} />}
++              {visible.traffic && <span className="lite-server-card__rate-total block truncate tabular-nums">{t("serverCard.cumulative")} {formatBytes(info.net_out_transfer)}</span>}
+             </div>
+             <div className="min-w-0">
+               <span className="lite-server-card__rate-label lite-server-card__rate-label--down"><span>↓</span>{t("serverCard.download")}</span>
+-              <SpeedValue text={formatSpeed(info.down)} />
+-              <span className="lite-server-card__rate-total block truncate tabular-nums">{t("serverCard.cumulative")} {formatBytes(info.net_in_transfer)}</span>
++              {visible.load && <SpeedValue text={formatSpeed(info.down)} />}
++              {visible.traffic && <span className="lite-server-card__rate-total block truncate tabular-nums">{t("serverCard.cumulative")} {formatBytes(info.net_in_transfer)}</span>}
+             </div>
+-          </div>
++          </div>}
+         </header>
+
+         <div className="lite-server-card__body">
+-          <section className="lite-server-card__resources">
++          {visible.load && <section className="lite-server-card__resources">
+             <ResourceMetric label="CPU" value={info.cpu.toFixed(1)} unit="%" percent={info.cpu} swatch={RESOURCE_SWATCH.cpu} />
+-            <ResourceMetric label={t("serverCard.mem")} value={info.mem.toFixed(1)} unit="%" percent={info.mem} swatch={RESOURCE_SWATCH.memory} />
+-            <ResourceMetric label={t("serverCard.stg")} value={info.stg.toFixed(1)} unit="%" percent={info.stg} swatch={RESOURCE_SWATCH.storage} />
+-            <ResourceMetric label={t("serverCard.load")} value={String(info.load_1)} percent={loadUsagePercent(info.load_1, info.cpu_cores)} swatch={RESOURCE_SWATCH.load} />
+-          </section>
++            {visible.hardware && <ResourceMetric label={t("serverCard.mem")} value={info.mem.toFixed(1)} unit="%" percent={info.mem} swatch={RESOURCE_SWATCH.memory} />}
++            {visible.hardware && <ResourceMetric label={t("serverCard.stg")} value={info.stg.toFixed(1)} unit="%" percent={info.stg} swatch={RESOURCE_SWATCH.storage} />}
++            <ResourceMetric label={t("serverCard.load")} value={String(info.load_1)} percent={visible.hardware && (info.cpu_cores ?? 0) > 0 ? loadUsagePercent(info.load_1, info.cpu_cores) : undefined} swatch={RESOURCE_SWATCH.load} />
++          </section>}
+
+           {showProbeWindow ? (
+             <ServerLatencySummary
+diff --git a/src/components/ServerDetailChart.tsx b/src/components/ServerDetailChart.tsx
+index d245301..840e320 100644
+--- a/src/components/ServerDetailChart.tsx
++++ b/src/components/ServerDetailChart.tsx
+@@ -1,3 +1,4 @@
++import { visible } from "@/lib/live-status-cache"
+ import HistoryTimePills from "@/components/HistoryTimePills"
+ import { ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart"
+ import { useWebSocketContext } from "@/hooks/use-websocket-context"
+@@ -270,7 +271,7 @@ export default function ServerDetailChart({ server_id, show = true }: { server_i
+   const { data: history = [], isPending } = useQuery({
+     queryKey: ["resource-history", server_id, hours, totals.memTotal, totals.diskTotal, totals.swapTotal],
+     queryFn: () => fetchResourceHistory(server_id, hours, totals),
+-    enabled: show && !!server,
++    enabled: visible.load && show && !!server,
+     placeholderData: keepPreviousData,
+     refetchOnWindowFocus: false,
+     refetchInterval: show ? historyRefetchMs(hours) : false,
+@@ -297,7 +298,7 @@ export default function ServerDetailChart({ server_id, show = true }: { server_i
+     return points
+   }, [history, server, websocketData])
+   const trafficSamples = useMemo(() => {
+-    if (!server || !websocketData) return []
++    if (!visible.load || !server || !websocketData) return []
+     const view = liveTrafficView(formatLiteInfo(websocketData.now, server).online, server.state.net_out_speed / 1024 / 1024, server.state.net_in_speed / 1024 / 1024)
+     return recordServerTraffic(server.id, view.up, view.down, websocketData.now)
+   }, [server, websocketData])
+@@ -329,8 +330,8 @@ export default function ServerDetailChart({ server_id, show = true }: { server_i
+   return (
+     <div className="lite-resource-page">
+       <div className="lite-resource-layout">
+-        <section className="lite-panel lite-traffic-panel" aria-labelledby="traffic-title">
+-          <header className="lite-panel__heading">
++        <section className="lite-panel lite-traffic-panel" aria-labelledby={visible.load ? "traffic-title" : undefined}>
++          {visible.load && <><header className="lite-panel__heading">
+             <div>
+               <h2 id="traffic-title">{t("serverDetail.liveTraffic")}</h2>
+             </div>
+@@ -340,18 +341,18 @@ export default function ServerDetailChart({ server_id, show = true }: { server_i
+             <div>
+               <span className="lite-speed-pair__label is-up">↑ {t("serverDetail.upload")}</span>
+               <SpeedMeasure text={formatSpeed(liveView.up)} />
+-              <p>{t("serverDetail.cumulative")} {formatBytes(info.net_out_transfer)}</p>
++              {visible.traffic && <p>{t("serverDetail.cumulative")} {formatBytes(info.net_out_transfer)}</p>}
+             </div>
+             <div>
+               <span className="lite-speed-pair__label is-down">↓ {t("serverDetail.download")}</span>
+               <SpeedMeasure text={formatSpeed(liveView.down)} />
+-              <p>{t("serverDetail.cumulative")} {formatBytes(info.net_in_transfer)}</p>
++              {visible.traffic && <p>{t("serverDetail.cumulative")} {formatBytes(info.net_in_transfer)}</p>}
+             </div>
+           </div>
+           <div className="lite-traffic-plot">
+             <TrafficChart key={server_id} samples={trafficSamples} />
+-          </div>
+-          <div className="lite-quota" aria-label={t("serverDetail.trafficUsage")}>
++          </div></>}
++          {visible.traffic && <div className="lite-quota" aria-label={t("serverDetail.trafficUsage")}>
+             <div className="lite-quota__label">
+               <h3>{t("serverDetail.periodTraffic")}</h3>
+               <span>
+@@ -367,9 +368,9 @@ export default function ServerDetailChart({ server_id, show = true }: { server_i
+               <span>{t("serverDetail.used")} {formatBytes(trafficUsed)}</span>
+               <span>{trafficRemaining === null ? "--" : `${t("serverDetail.remaining")} ${formatBytes(trafficRemaining)}`}</span>
+             </div>
+-          </div>
++          </div>}
+         </section>
+-        <section className="lite-panel lite-resources-panel" aria-labelledby="resource-usage-title" aria-label={t("serverDetail.resourceUsage")}>
++        {visible.load && <section className="lite-panel lite-resources-panel" aria-labelledby="resource-usage-title" aria-label={t("serverDetail.resourceUsage")}>
+           <header className="lite-panel__heading">
+             <div>
+               <h2 id="resource-usage-title">{t("serverDetail.currentResources")}</h2>
+@@ -386,7 +387,7 @@ export default function ServerDetailChart({ server_id, show = true }: { server_i
+               value={`${info.cpu.toFixed(1)}%`}
+               swatch={RESOURCE_SWATCH.cpu}
+             />
+-            <ResourceMetric
++            {visible.hardware && <><ResourceMetric
+               dataKey="memory"
+               label={t("serverDetail.mem")}
+               percent={info.mem}
+@@ -411,7 +412,7 @@ export default function ServerDetailChart({ server_id, show = true }: { server_i
+               total={info.disk_total ? formatBytes(info.disk_total) : undefined}
+               value={`${info.disk.toFixed(1)}%`}
+               swatch={RESOURCE_SWATCH.storage}
+-            />
++            /></>}
+           </div>
+           <div className="lite-load-row">
+             <span><i style={{ background: RESOURCE_SWATCH.load }} />{t("serverDetail.load")}</span>
+@@ -458,10 +459,10 @@ export default function ServerDetailChart({ server_id, show = true }: { server_i
+               <span>{info.last_active_time_string || "--"}</span>
+             </div>
+           </div>
+-        </section>
++        </section>}
+       </div>
+
+-      <section className="lite-panel lite-history-section" aria-labelledby="resource-history-title">
++      {visible.load && <section className="lite-panel lite-history-section" aria-labelledby="resource-history-title">
+         <header className="lite-history-heading">
+           <h2 id="resource-history-title">{t("serverDetail.resourceTrend")}</h2>
+           <div className="lite-history-controls">
+@@ -477,7 +478,7 @@ export default function ServerDetailChart({ server_id, show = true }: { server_i
+             isLoading={isPending}
+             series={[{ key: "cpu", label: "CPU", color: RESOURCE_SWATCH.cpu }]}
+           />
+-          <ResourceHistoryCard
++          {visible.hardware && <><ResourceHistoryCard
+             label={t("serverDetail.mem")}
+             dataKey="memory"
+             hours={hours}
+@@ -492,7 +493,7 @@ export default function ServerDetailChart({ server_id, show = true }: { server_i
+             chartData={chartData}
+             isLoading={isPending}
+             series={[{ key: "storage", label: t("serverDetail.storage"), color: RESOURCE_SWATCH.storage }]}
+-          />
++          /></>}
+           <ResourceHistoryCard
+             label={t("serverDetail.connections")}
+             dataKey="connections"
+@@ -503,7 +504,7 @@ export default function ServerDetailChart({ server_id, show = true }: { server_i
+             unit="count"
+           />
+         </div>
+-      </section>
++      </section>}
+     </div>
+   )
+ }
+diff --git a/src/components/ServerDetailOverview.tsx b/src/components/ServerDetailOverview.tsx
+index 8fa0744..1f85bce 100644
+--- a/src/components/ServerDetailOverview.tsx
++++ b/src/components/ServerDetailOverview.tsx
+@@ -1,3 +1,4 @@
++import { visible } from "@/lib/live-status-cache"
+ import ServerFlag from "@/components/ServerFlag"
+ import TabSwitch from "@/components/TabSwitch"
+ import { useWebSocketContext } from "@/hooks/use-websocket-context"
+@@ -152,7 +153,7 @@ export default function ServerDetailOverview({
+   const info = formatLiteInfo(websocketData.now, server)
+   const os = systemName(info.platform)
+   const bandwidth = serverBandwidthLabel(server.bandwidth)
+-  const meta = [os, info.arch, bandwidth].filter(Boolean).join(" · ")
++  const meta = [visible.hardware && os, visible.hardware && info.arch, visible.bandwidth && bandwidth].filter(Boolean).join(" · ")
+
+   return (
+     <div className="lite-server-head">
+diff --git a/src/components/ServerOverview.tsx b/src/components/ServerOverview.tsx
+index c2fdb2a..01393d9 100644
+--- a/src/components/ServerOverview.tsx
++++ b/src/components/ServerOverview.tsx
+@@ -1,3 +1,4 @@
++import { visible } from "@/lib/live-status-cache"
+ import { useStatus } from "@/hooks/use-status"
+ import TrafficSpeedTooltip, { TrafficHoverDots } from "@/components/TrafficSpeedTooltip"
+ import { formatBytes, formatClockTime, formatSpeed, splitFormattedMeasure } from "@/lib/format"
+@@ -226,23 +227,23 @@ export default function ServerOverview({ online, offline, total, up, down, upSpe
+         </div>
+       </header>
+
+-      <div className="lite-home-overview__metrics" data-testid="home-mobile-metrics">
+-        <article>
++      {(visible.load || visible.traffic) && <div className="lite-home-overview__metrics" data-testid="home-mobile-metrics">
++        {visible.load && <article>
+           <span>{t("serverOverview.connectionCount")}</span>
+           <Measure text={`${connections} ${t("serverOverview.connectionUnit")}`} />
+           <p>TCP {tcp} · UDP {udp}</p>
+-        </article>
+-        <article>
++        </article>}
++        {visible.load && <article>
+           <span>{t("serverOverview.liveBandwidth")}</span>
+           <Measure text={liveSpeed} />
+           <p>{t("serverOverview.upPlusDown")}</p>
+-        </article>
+-        <article>
++        </article>}
++        {visible.traffic && <article>
+           <span>{t("serverOverview.totalTraffic")}</span>
+           <Measure text={formatBytes(up + down)} />
+           <p>{t("serverOverview.bothDirections")}</p>
+-        </article>
+-        <article>
++        </article>}
++        {visible.load && visible.hardware && <><article>
+           <span>{t("serverOverview.averageCpu")}</span>
+           <Measure text={onlineServers.length ? `${cpuPercent.toFixed(1)} %` : "--"} />
+           <p>{totalCores > 0 ? t("serverOverview.totalCores", { count: totalCores }) : "--"}</p>
+@@ -259,10 +260,10 @@ export default function ServerOverview({ online, offline, total, up, down, upSpe
+           <Measure text={onlineServers.length ? formatBytes(usedDisk) : "--"} />
+           <p>{totalDisk > 0 ? t("serverOverview.usageShare", { percent: diskPercent.toFixed(1), size: formatBytes(totalDisk) }) : "--"}</p>
+           <div className="lite-home-overview__meter" aria-hidden="true"><i style={{ width: `${Math.min(100, diskPercent)}%`, background: resourceFill(diskPercent, RESOURCE_SWATCH.storage) }} /></div>
+-        </article>
+-      </div>
++        </article></>}
++      </div>}
+
+-      <section className="lite-home-overview__flow" aria-label={t("serverOverview.liveSpeed")} data-testid="home-mobile-flow">
++      {visible.load && <section className="lite-home-overview__flow" aria-label={t("serverOverview.liveSpeed")} data-testid="home-mobile-flow">
+         <header>
+           <h2>{t("serverOverview.liveSpeed")}</h2>
+           <span>{windowLabel}</span>
+@@ -278,10 +279,10 @@ export default function ServerOverview({ online, offline, total, up, down, upSpe
+           </div>
+         </div>
+         <DualTrafficChart samples={trafficSamples} height={65} />
+-      </section>
++      </section>}
+
+-      <div className="lite-home-overview__layout">
+-        <article className="lite-home-overview__live">
++      {(visible.load || visible.traffic) && <div className="lite-home-overview__layout">
++        {visible.load && <article className="lite-home-overview__live">
+           <header>
+             <span>{t("serverOverview.liveBandwidth")}</span>
+             <span className="lite-home-overview__live-total"><Measure text={liveSpeed} /></span>
+@@ -298,21 +299,21 @@ export default function ServerOverview({ online, offline, total, up, down, upSpe
+             </div>
+           </div>
+           <DualTrafficChart samples={trafficSamples} height={92} />
+-        </article>
++        </article>}
+         <article className="lite-home-overview__stats">
+           <div className="lite-home-overview__primary">
+-            <div>
++            {visible.load && <div>
+               <span>{t("serverOverview.connectionCount")}</span>
+               <Measure text={`${connections} ${t("serverOverview.connectionUnit")}`} />
+               <p>TCP {tcp} · UDP {udp}</p>
+-            </div>
+-            <div>
++            </div>}
++            {visible.traffic && <div>
+               <span>{t("serverOverview.totalTraffic")}</span>
+               <Measure text={formatBytes(up + down)} />
+               <p>{t("serverOverview.uploadShort")} {formatBytes(up)} · {t("serverOverview.downloadShort")} {formatBytes(down)}</p>
+-            </div>
++            </div>}
+           </div>
+-          <div className="lite-home-overview__resources">
++          {visible.load && visible.hardware && <div className="lite-home-overview__resources">
+             <div>
+               <span>{t("serverOverview.averageCpu")}</span>
+               <Measure text={onlineServers.length ? `${cpuPercent.toFixed(1)} %` : "--"} />
+@@ -331,9 +332,9 @@ export default function ServerOverview({ online, offline, total, up, down, upSpe
+               <p>{totalDisk > 0 ? t("serverOverview.totalDisk", { size: formatBytes(totalDisk), percent: diskPercent.toFixed(1) }) : "--"}</p>
+               <div className="lite-home-overview__meter" aria-hidden="true"><i style={{ width: `${Math.min(100, diskPercent)}%`, background: resourceFill(diskPercent, RESOURCE_SWATCH.storage) }} /></div>
+             </div>
+-          </div>
++          </div>}
+         </article>
+-      </div>
++      </div>}
+     </section>
+   )
+ }
+diff --git a/src/components/billingInfo.tsx b/src/components/billingInfo.tsx
+index 5a58433..02fa581 100644
+--- a/src/components/billingInfo.tsx
++++ b/src/components/billingInfo.tsx
+@@ -1,3 +1,4 @@
++import { visible } from "@/lib/live-status-cache"
+ import { getBillingRemainingTone } from "@/lib/billing-status"
+ import { formatRemainingValue } from "@/lib/remaining-value"
+ import { readShowServerRemainingValue } from "@/lib/theme-config"
+@@ -26,20 +27,21 @@ export default function BillingInfo({
+     const id = window.setInterval(() => setTick((value) => value + 1), 30000)
+     return () => window.clearInterval(id)
+   }, [])
+-  if (!billingData) return null
++  if (!billingData || !(visible.price || visible.expiry)) return null
+
++  const showExpiry = visible.expiry && Boolean(billingData.endDate)
+   const hasPrice = Boolean(billingData.amount && billingData.amount !== "0" && billingData.amount !== "-1")
+   const price = hasPrice
+-    ? `${formatBillingAmount(billingData.amount, billingData.currency)}/${billingData.cycle}`
++    ? `${formatBillingAmount(billingData.amount, billingData.currency)}${billingData.cycle ? `/${billingData.cycle}` : ""}`
+     : billingData.amount === "-1"
+       ? t("billingInfo.free")
+       : "--"
+   let indefinite = false
+   let days = 0
+
+-  if (isLongTermExpiry(billingData.endDate)) {
++  if (showExpiry && isLongTermExpiry(billingData.endDate)) {
+     indefinite = true
+-  } else if (billingData.endDate) {
++  } else if (showExpiry) {
+     try {
+       days = getDaysBetweenDatesWithAutoRenewal(billingData).days
+     } catch {
+@@ -56,22 +58,22 @@ export default function BillingInfo({
+     : indefinite
+       ? { bg: "#F4F6F8", fg: "#637381", darkFg: "#C4CDD5" }
+       : { bg: "rgba(34,197,94,0.10)", fg: "#118D57", darkFg: "#61C8A5" }
+-  const remainingValueLabel = readShowServerRemainingValue()
++  const remainingValueLabel = visible.price && showExpiry && readShowServerRemainingValue()
+     ? formatRemainingValue(remainingValue, remainingValueCurrency || billingData.currency)
+     : ""
+
+   if (variant === "card") {
+     const amountLabel = hasPrice ? formatBillingAmount(billingData.amount, billingData.currency) : price
+-    const cycleLabel = hasPrice ? `/${billingData.cycle}` : ""
+-    const dayLine = indefinite || expired ? remainingDaysText : `${remainingLabel} ${remainingDaysText}`
++    const cycleLabel = hasPrice && billingData.cycle ? `/${billingData.cycle}` : ""
++    const dayLine = !showExpiry ? "" : indefinite || expired ? remainingDaysText : `${remainingLabel} ${remainingDaysText}`
+     const daysDanger = expired || remainingTone === "danger"
+     return (
+       <div className={remainingValueLabel ? "lite-server-card__bill lite-server-card__bill--stacked" : "lite-server-card__bill"}>
+-        <strong className="lite-server-card__footer-price">
++        {visible.price && <strong className="lite-server-card__footer-price">
+           {amountLabel}
+           {cycleLabel ? <small>{cycleLabel}</small> : null}
+-        </strong>
+-        {amountLabel && (dayLine || remainingValueLabel) ? <i className="lite-server-card__footer-rule" aria-hidden="true" /> : null}
++        </strong>}
++        {visible.price && amountLabel && (dayLine || remainingValueLabel) ? <i className="lite-server-card__footer-rule" aria-hidden="true" /> : null}
+         {dayLine || remainingValueLabel ? (
+           <span className="lite-server-card__footer-remain">
+             {dayLine ? (
+@@ -92,8 +94,8 @@ export default function BillingInfo({
+
+   return (
+     <div className="billing inline-flex max-w-full flex-wrap items-center gap-1.5">
+-      <strong className="truncate whitespace-nowrap text-[11px] font-medium text-[#637381]">{price}</strong>
+-      <Chip
++      {visible.price && <strong className="truncate whitespace-nowrap text-[11px] font-medium text-[#637381]">{price}</strong>}
++      {showExpiry && <Chip
+         size="small"
+         label={indefinite || expired ? remainingDaysText : `${remainingLabel} ${remainingDaysText}`}
+         sx={{
+@@ -106,7 +108,7 @@ export default function BillingInfo({
+           ".dark &": { color: chipColor.darkFg, bgcolor: remainingTone === "danger" || expired ? "rgba(255,86,48,0.16)" : "#2A3A4D" },
+           "& .MuiChip-label": { px: 0.75 },
+         }}
+-      />
++      />}
+       {remainingValueLabel ? (
+         <Chip
+           size="small"
+diff --git a/src/context/websocket-provider.tsx b/src/context/websocket-provider.tsx
+index dc0e592..e3b713c 100644
+--- a/src/context/websocket-provider.tsx
++++ b/src/context/websocket-provider.tsx
+@@ -1,6 +1,5 @@
+ import { SharedClient } from "@/hooks/use-rpc2"
+ import { isRpcAuthLossError } from "@/lib/rpc-auth"
+-import { readLiveStatusCache, writeLiveStatusCache } from "@/lib/live-status-cache"
+ import { getLiteNodes, normalizeLiteServerStatus } from "@/lib/utils"
+ import React, { useCallback, useEffect, useRef, useState } from "react"
+
+@@ -8,16 +7,8 @@ import { WebSocketContext, WebSocketContextType } from "./websocket-context"
+
+ const STATUS_POLL_MS = 5000
+
+-function liveStatusStorage(): Storage | null {
+-  try {
+-    return window.sessionStorage
+-  } catch {
+-    return null
+-  }
+-}
+-
+ export const WebSocketProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+-  const [lastMessage, setLastMessage] = useState<{ data: string } | null>(() => readLiveStatusCache(liveStatusStorage()))
++  const [lastMessage, setLastMessage] = useState<{ data: string } | null>(null)
+   const [connected, setConnected] = useState(false)
+   const activeRef = useRef(false)
+   const requestRunningRef = useRef(false)
+@@ -41,11 +32,12 @@ export const WebSocketProvider: React.FC<{ children: React.ReactNode }> = ({ chi
+       if (!activeRef.current) return
+
+       const message = { data: JSON.stringify(normalizeLiteServerStatus(status, nodes)) }
+-      writeLiveStatusCache(liveStatusStorage(), message.data)
+       setLastMessage(message)
+       setConnected(true)
+     } catch (error) {
+       if (isRpcAuthLossError(error)) {
++        setConnected(false)
++        setLastMessage(null)
+         stopPolling()
+         try {
+           SharedClient().pause()
+diff --git a/src/index.css b/src/index.css
+index 82177bb..da23b7b 100644
+--- a/src/index.css
++++ b/src/index.css
+@@ -1320,6 +1320,18 @@ html.dark .lite-home-overview {
+   gap: 32px;
+ }
+
++.lite-home-overview__layout > :only-child,
++.lite-home-overview__primary > :only-child,
++.lite-resource-layout > :only-child {
++  grid-column: 1 / -1;
++}
++
++.lite-home-overview__stats:only-child {
++  margin-top: 0;
++  padding: 0;
++  border: 0;
++}
++
+ .lite-home-overview__primary span,
+ .lite-home-overview__resources span {
+   display: block;
+diff --git a/src/lib/lite-api.ts b/src/lib/lite-api.ts
+index 4b5ca59..a14b6f7 100644
+--- a/src/lib/lite-api.ts
++++ b/src/lib/lite-api.ts
+@@ -1,3 +1,4 @@
++import { applyVisibility } from "./live-status-cache"
+ import { SharedClient } from "@/hooks/use-rpc2"
+ import { MonitorResponse, ServerGroupResponse, SettingResponse } from "@/types/lite-api"
+
+@@ -708,6 +709,7 @@ export async function fetchSetting(): Promise<SettingResponse> {
+     throw new Error(json?.message || publicData?.error || "Failed to fetch public settings")
+   }
+
++  applyVisibility(publicData.visibility, publicData.is_admin === true)
+   let privateSite = publicData.private_site === true
+   if (privateSite) {
+     try {
+diff --git a/src/lib/live-status-cache.ts b/src/lib/live-status-cache.ts
+index 8ab2a20..dc59cd8 100644
+--- a/src/lib/live-status-cache.ts
++++ b/src/lib/live-status-cache.ts
+@@ -1,3 +1,35 @@
++// Set before mounting the dashboard. A changed policy or identity starts
++// a fresh document, including a fresh RPC connection and query cache.
++export const visible = {
++  hardware: false, ip: false, load: false, return_route: false,
++  bandwidth: false, traffic: false, price: false, expiry: false,
++}
++let accessKey: string | undefined
++
++export function applyVisibility(flags: Partial<typeof visible> | undefined, admin: boolean) {
++  const next = { ...visible }
++  for (const key of Object.keys(next) as (keyof typeof next)[]) {
++    next[key] = flags ? flags[key] === true : true
++  }
++  const key = JSON.stringify([admin, next])
++  if (accessKey === key) return
++  try {
++    sessionStorage.removeItem(LIVE_STATUS_CACHE_KEY)
++    for (const item of Object.keys(sessionStorage)) {
++      if (/^server_.*_public_note$/.test(item)) sessionStorage.removeItem(item)
++    }
++  } catch {
++    // Storage may be unavailable. No dashboard data is restored from it.
++  }
++  if (accessKey !== undefined) {
++    document.documentElement.style.visibility = "hidden"
++    window.location.reload()
++    return
++  }
++  Object.assign(visible, next)
++  accessKey = key
++}
++
+ export const LIVE_STATUS_CACHE_KEY = "lite-live-status-v1"
+ export const LIVE_STATUS_CACHE_MAX_AGE_MS = 5 * 60_000
+
+diff --git a/src/lib/theme-billing.ts b/src/lib/theme-billing.ts
+index fba667b..5e9a415 100644
+--- a/src/lib/theme-billing.ts
++++ b/src/lib/theme-billing.ts
+@@ -74,15 +74,17 @@ export function mergeThemeBillingDataMod(
+     amount: string
+     currency: string
+   },
++  visible?: { price: boolean; expiry: boolean },
+ ): ThemeBillingDataMod | null {
+-  const endDate = resolveThemeBillingEndDate(server.expiredAt, existing?.endDate)
+-  if (!endDate) return null
++  const endDate = visible?.expiry === false ? null : resolveThemeBillingEndDate(server.expiredAt, existing?.endDate)
++  const amount = visible?.price === false ? "" : existing?.amount || server.amount
++  if (!endDate && !(visible?.price && amount && amount !== "0")) return null
+   return {
+-    startDate: existing?.startDate || server.startDate,
+-    endDate,
+-    autoRenewal: existing?.autoRenewal || server.autoRenewal || "",
+-    cycle: existing?.cycle || (server.cycle === "-1" ? "" : server.cycle),
+-    amount: existing?.amount || server.amount,
+-    currency: server.currency || existing?.currency || "",
++    startDate: endDate && visible?.price !== false ? existing?.startDate || server.startDate : null,
++    endDate: endDate || "",
++    autoRenewal: endDate && visible?.price !== false ? existing?.autoRenewal || server.autoRenewal || "" : "",
++    cycle: visible?.price === false ? "" : existing?.cycle || (server.cycle === "-1" ? "" : server.cycle),
++    amount,
++    currency: visible?.price === false ? "" : server.currency || existing?.currency || "",
+   }
+ }
+diff --git a/src/lib/utils.ts b/src/lib/utils.ts
+index dd4a54a..be329f0 100644
+--- a/src/lib/utils.ts
++++ b/src/lib/utils.ts
+@@ -1,3 +1,4 @@
++import { visible } from "./live-status-cache"
+ import { SharedClient } from "@/hooks/use-rpc2"
+ import { detectCanadianDollarCurrency, detectHongKongDollarCurrency, getStaticCurrencyLabel } from "@/lib/currency-label"
+ import { formatBytes } from "@/lib/format"
+@@ -56,7 +57,7 @@ export function formatLiteInfo(now: number, serverInfo: LiteServer) {
+     load_1: serverInfo.state.load_1?.toFixed(2) || 0.0,
+     load_5: serverInfo.state.load_5?.toFixed(2) || 0.0,
+     load_15: serverInfo.state.load_15?.toFixed(2) || 0.0,
+-    public_note: handlePublicNote(serverInfo.uuid || serverInfo.id, serverInfo.public_note || ""),
++    public_note: serverInfo.public_note || "",
+     traffic_limit: serverInfo.traffic_limit || 0,
+     traffic_limit_type: serverInfo.traffic_limit_type || "sum",
+     traffic_reset_day: serverInfo.traffic_reset_day || 0,
+@@ -366,20 +367,6 @@ export function parsePublicNote(publicNote: string): PublicNoteData | null {
+   }
+ }
+
+-// Cache only current public_note values. Never resurrect an empty note from old
+-// storage, otherwise deleted/recreated nodes can inherit stale card metadata.
+-export function handlePublicNote(serverKey: string | number, publicNote: string): string {
+-  const storageKey = `server_${serverKey}_public_note`
+-
+-  if (!publicNote) {
+-    sessionStorage.removeItem(storageKey)
+-    return ""
+-  }
+-
+-  sessionStorage.setItem(storageKey, publicNote)
+-  return publicNote
+-}
+-
+ let liteServerCache: any[] = []
+
+ const countryFlagToCode = (flag: string): string => {
+@@ -502,7 +489,7 @@ function buildPublicNoteFromNode(server: any, existingPublicNote?: string): stri
+         cycle,
+         amount,
+         currency,
+-      }),
++      }, visible),
+       planDataMod: {
+         bandwidth: existing?.planDataMod?.bandwidth || "",
+         // 当 traffic_limit==0 时，不从节点写入流量信息
+@@ -565,7 +552,7 @@ export const normalizeLiteServerStatus = (data: any, nodes: Record<string, any>)
+     const bootTime = status ? new Date(status.time).getTime() / 1000 - (status.uptime || 0) : 0
+
+     const host = {
+-      platform: server.os,
++      platform: server.os || "",
+       platform_version: server.kernel_version,
+       cpu: [server.cpu_name],
+       cpu_cores: Number(server.cpu_cores) || 0,
+@@ -621,7 +608,7 @@ export const normalizeLiteServerStatus = (data: any, nodes: Record<string, any>)
+     const id = uuidToNumber(uuid)
+     const online = status ? status.online === true : false
+     const liveView = liveTrafficView(online, state.net_out_speed / 1024 / 1024, state.net_in_speed / 1024 / 1024)
+-    recordServerTraffic(id, liveView.up, liveView.down, now)
++    if (visible.load) recordServerTraffic(id, liveView.up, liveView.down, now)
+
+     return {
+       uuid,
+diff --git a/src/pages/Server.tsx b/src/pages/Server.tsx
+index 02267ec..3368c63 100644
+--- a/src/pages/Server.tsx
++++ b/src/pages/Server.tsx
+@@ -1,3 +1,4 @@
++import { visible } from "@/lib/live-status-cache"
+ import GroupSwitch from "@/components/GroupSwitch"
+ import ServerCard from "@/components/ServerCard"
+ import ServerOverview from "@/components/ServerOverview"
+@@ -53,7 +54,7 @@ export default function Servers() {
+   const cardColumns = useHomeCardColumns()
+   const [currentGroup, setCurrentGroup] = useState("All")
+   const themeSort = readThemeHomeSort()
+-  const [sortType, setSortType] = useState<SortType>(themeSort.sortType)
++  const [sortType, setSortType] = useState<SortType>(visible.load || themeSort.sortType === "name" ? themeSort.sortType : "default")
+   const sortOrder = themeSort.sortOrder
+   const { data: groupData } = useQuery({
+     queryKey: ["server-group"],
+@@ -88,7 +89,7 @@ export default function Servers() {
+   const { data: returnRoutes = {} } = useQuery({
+     queryKey: ["home-return-routes"],
+     queryFn: fetchPublicReturnRoutes,
+-    enabled: latencyEntityIds.length > 0,
++    enabled: visible.return_route && latencyEntityIds.length > 0,
+     staleTime: 15_000,
+     refetchInterval: 15_000,
+     refetchOnWindowFocus: false,
+@@ -201,7 +202,7 @@ export default function Servers() {
+           aria-label={t("home.sort")}
+           sx={{ minWidth: 112, height: 32, fontSize: 11, flexShrink: 0, ".MuiSelect-select": { py: 0.75 } }}
+         >
+-          {SORT_OPTION_KEYS.map((option) => (
++          {SORT_OPTION_KEYS.filter(({ value }) => visible.load || value === "default" || value === "name").map((option) => (
+             <MenuItem key={option.value} value={option.value}>{t(option.labelKey)}</MenuItem>
+           ))}
+         </Select>
+diff --git a/src/pages/ServerDetail.tsx b/src/pages/ServerDetail.tsx
+index 7c56500..1388dc8 100644
+--- a/src/pages/ServerDetail.tsx
++++ b/src/pages/ServerDetail.tsx
+@@ -1,3 +1,4 @@
++import { visible } from "@/lib/live-status-cache"
+ import { NetworkChart } from "@/components/NetworkChart"
+ import ServerDetailChart from "@/components/ServerDetailChart"
+ import ServerDetailOverview from "@/components/ServerDetailOverview"
+@@ -16,7 +17,8 @@ export default function ServerDetail() {
+   const { id: routeId } = useParams()
+   const [searchParams, setSearchParams] = useSearchParams()
+   const pingTaskId = parsePingTaskId(searchParams.get("ping_task"))
+-  const openNetworkView = isNetworkView(searchParams.get("view")) || pingTaskId !== undefined
++  const hasDetails = visible.load || visible.traffic
++  const openNetworkView = !hasDetails || isNetworkView(searchParams.get("view")) || pingTaskId !== undefined
+   const serverId = routeId ? resolveServerRouteId(routeId) : null
+   const [currentTab, setCurrentTab] = useState(openNetworkView ? tabs[1] : tabs[0])
+
+@@ -38,7 +40,7 @@ export default function ServerDetail() {
+       <section className="lite-detail-head">
+         <ServerDetailOverview
+           server_id={serverId}
+-          tabs={tabs}
++          tabs={hasDetails ? tabs : [tabs[1]]}
+           currentTab={currentTab}
+           setCurrentTab={selectTab}
+         />
+@@ -49,7 +51,7 @@ export default function ServerDetail() {
+           data-testid="server-detail-panel"
+           className={cn("w-full transition-opacity duration-200 ease-out motion-reduce:transition-none", currentTab === tabs[0] ? "relative opacity-100" : "pointer-events-none absolute inset-x-0 top-0 overflow-hidden opacity-0")}
+         >
+-          <ServerDetailChart server_id={serverId} show={currentTab === tabs[0]} />
++          {hasDetails && <ServerDetailChart server_id={serverId} show={currentTab === tabs[0]} />}
+         </div>
+         <div
+           aria-hidden={currentTab !== tabs[1]}
+diff --git a/tests/expiry-remaining.test.ts b/tests/expiry-remaining.test.ts
+index 8e5e24b..044f03e 100644
+--- a/tests/expiry-remaining.test.ts
++++ b/tests/expiry-remaining.test.ts
+@@ -10,6 +10,32 @@ import {
+   THEME_LONG_TERM_END_DATE,
+ } from "../src/lib/theme-billing.ts"
+
++test("billing keeps a visible price without inventing expiry and handles both visibility flags independently", () => {
++  const server = { expiredAt: "", autoRenewal: "1", cycle: "month", amount: "10", currency: "USD" }
++  const both = { price: true, expiry: true }
++  const undated = mergeThemeBillingDataMod(undefined, server, both)
++  assert.equal(undated?.amount, "10")
++  assert.equal(undated?.endDate, "")
++  const note = { amount: "12", endDate: "2027-03-02", startDate: "2027-02-02" }
++  const price = mergeThemeBillingDataMod(note, server, { price: true, expiry: false })
++  assert.equal(price?.amount, "12")
++  assert.equal(price?.endDate, "")
++  assert.ok(!price?.startDate)
++  const expiry = mergeThemeBillingDataMod(note, server, { price: false, expiry: true })
++  assert.equal(expiry?.endDate, note.endDate)
++  assert.ok(!expiry?.amount && !expiry?.cycle && !expiry?.startDate)
++  assert.equal(mergeThemeBillingDataMod(note, server, { price: false, expiry: false }), null)
++  assert.equal(mergeThemeBillingDataMod(undefined, { ...server, amount: "" }, both), null)
++})
++
++test("single summary and detail panels occupy both columns without a separator", () => {
++  const css = readFileSync(new URL("../src/index.css", import.meta.url), "utf8")
++  for (const selector of ["lite-home-overview__layout", "lite-home-overview__primary", "lite-resource-layout"]) {
++    assert.ok(css.includes(`.${selector} > :only-child`))
++  }
++  assert.match(css, /\.lite-home-overview__stats:only-child\s*\{[^}]*border: 0/)
++})
++
+ test("theme remaining days stay in days and ceil sub-day remainders", () => {
+   const expire = "2026-10-01T12:00:00.000Z"
+   const now = Date.parse("2026-10-01T00:00:00.000Z")
+diff --git a/tests/meter-tone.test.ts b/tests/meter-tone.test.ts
+index 5de6b7a..bd3ccb2 100644
+--- a/tests/meter-tone.test.ts
++++ b/tests/meter-tone.test.ts
+@@ -55,6 +55,8 @@ test("load bars use per-core load instead of the CPU model name count", () => {
+   assert.equal(resourceUsageTone(loadUsagePercent(3.6, 4)), "coral")
+   assert.match(utils, /cpu_cores: Number\(server\.cpu_cores\) \|\| 0/)
+   assert.match(serverCard, /loadUsagePercent\(info\.load_1, info\.cpu_cores\)/)
++  assert.match(serverCard, /visible\.hardware && \(info\.cpu_cores \?\? 0\) > 0 \? loadUsagePercent/)
++  assert.match(serverCard, /percent !== undefined && <div className="lite-server-card__meter"/)
+   assert.match(serverCard, /resourceUsageTone/)
+   assert.match(serverCard, /RESOURCE_SWATCH\.(cpu|memory|storage|load)/)
+   assert.match(css, /--card-accent: #078dee/)
+diff --git a/tests/public-dashboard.test.ts b/tests/public-dashboard.test.ts
+index 909edb3..9b80f8c 100644
+--- a/tests/public-dashboard.test.ts
++++ b/tests/public-dashboard.test.ts
+@@ -227,8 +227,8 @@ test("applies homepage sort from theme settings", () => {
+ test("keeps public dashboard polling cheap", () => {
+   assert.match(websocket, /STATUS_POLL_MS = 5000/)
+   assert.match(websocket, /getLiteNodes\(false\)/)
+-  assert.match(websocket, /readLiveStatusCache/)
+-  assert.match(websocket, /writeLiveStatusCache/)
++  assert.doesNotMatch(websocket, /readLiveStatusCache|writeLiveStatusCache/)
++  assert.match(liteApi, /publicData\.visibility/)
+   assert.doesNotMatch(websocket, /messageHistory|HISTORY_LIMIT|needReconnect/)
+   assert.match(liteApi, /public:getPingMetricStats/)
+   assert.match(liteApi, /historyMaxPoints/)
+diff --git a/tests/traffic-reset.test.ts b/tests/traffic-reset.test.ts
+index bd12995..fdf5f26 100644
+--- a/tests/traffic-reset.test.ts
++++ b/tests/traffic-reset.test.ts
+@@ -65,10 +65,12 @@ test("advances default 00:00:00 midnight reset to next cycle immediately on rese
+     ),
+     30,
+   )
+-  assert.equal(daysUntilTrafficReset(18, morningOnResetDay), 30)
++  // The numeric shorthand uses the browser's local calendar.
++  const localMorning = new Date(2026, 10, 18, 2, 56, 54)
++  assert.equal(daysUntilTrafficReset(18, localMorning), 30)
+
+   // Before midnight on the 17th -> 1 day left
+-  const dayBefore = new Date("2026-11-17T23:00:00+08:00")
++  const dayBefore = new Date(2026, 10, 17, 23)
+   assert.equal(daysUntilTrafficReset(18, dayBefore), 1)
+ })
+
+diff --git a/tests/theme-settings.test.ts b/tests/theme-settings.test.ts
+index f86ec97..a4b1962 100644
+--- a/tests/theme-settings.test.ts
++++ b/tests/theme-settings.test.ts
+@@ -20,7 +20,7 @@ test("publishes the independent Lite-Theme identity", () => {
+   assert.equal(existsSync(new URL("../komari-theme.json", import.meta.url)), false)
+   assert.equal(manifest.name, "Lite-Theme")
+   assert.equal(manifest.short, "lite-theme")
+-  assert.equal(manifest.version, "1.3.0")
++  assert.equal(manifest.version, "1.3.1")
+   assert.equal(manifest.author, "Nomi")
+   assert.equal(manifest.url, "https://github.com/nuomiiiii/Lite-theme")
+   assert.equal(manifest.preview, "preview.png")

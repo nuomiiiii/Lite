@@ -58,7 +58,9 @@ runs:
             exit 1
           fi
         fi
+        git apply --whitespace=error "$GITHUB_WORKSPACE/frontend-patches/Lite-web.patch"
         npm ci
+        npm test
         VITE_SYSTEM_UI_BUILD=1 VITE_BASE_URL=/system-assets/ npm run build
         cd ..
 
@@ -79,7 +81,9 @@ runs:
         git clone --depth=1 --branch "$theme_ref" "$theme_repo" "$theme_dir"
         (
           cd "$theme_dir"
+          git apply --whitespace=error "$GITHUB_WORKSPACE/frontend-patches/Lite-theme.patch"
           npm ci
+          npm test
           npm run build
           node -e "const t=JSON.parse(require('fs').readFileSync('Lite-theme.json','utf8')); if(!t.version) process.exit(1); console.log('Bundled Lite-theme version '+t.version)"
         )

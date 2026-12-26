@@ -137,6 +137,7 @@ func adminGetSettings(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.Jso
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to get settings: "+err.Error(), nil)
 	}
 	stripRetiredAdminSettings(cst)
+	config.EffectiveVisibility(false).ApplySettings(cst)
 	if meta := rpc.MetaFromContext(ctx); meta != nil && meta.Principal != nil && (meta.Principal.IsAPIKey || meta.Principal.Type == rpc.PrincipalAPIKey) {
 		cst[config.ApiKeyKey] = ""
 	}
@@ -177,6 +178,13 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	cfg := make(map[string]interface{})
 	if err := req.BindParams(&cfg); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
+	}
+	for key, value := range cfg {
+		if config.IsVisibilitySetting(key) {
+			if _, ok := value.(bool); !ok {
+				return nil, rpc.MakeError(rpc.InvalidParams, key+" must be a boolean", nil)
+			}
+		}
 	}
 	if settingsRequireHumanSession(cfg) {
 		if err := denyAPIKey(ctx); err != nil {

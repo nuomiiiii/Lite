@@ -103,6 +103,7 @@ func TestAdminSessionRevocationHasZeroWindowAndBatchConsistency(t *testing.T) {
 	batchRec := postRPC(sessionToken, []map[string]any{
 		{"jsonrpc": "2.0", "id": 10, "method": "admin:testDeleteOwnSession"},
 		{"jsonrpc": "2.0", "id": 11, "method": "admin:testSessionEcho"},
+		{"jsonrpc": "2.0", "id": 12, "method": "common:getNodes"},
 	})
 	if batchRec.Code != http.StatusOK {
 		t.Fatalf("batch status = %d, body = %s", batchRec.Code, batchRec.Body.String())
@@ -111,14 +112,18 @@ func TestAdminSessionRevocationHasZeroWindowAndBatchConsistency(t *testing.T) {
 	if err := json.Unmarshal(batchRec.Body.Bytes(), &batchResps); err != nil {
 		t.Fatal(err)
 	}
-	if len(batchResps) != 2 {
-		t.Fatalf("batch len = %d, want 2", len(batchResps))
+	if len(batchResps) != 3 {
+		t.Fatalf("batch len = %d, want 3", len(batchResps))
 	}
 	if batchResps[0].Error != nil {
 		t.Fatalf("batch[0] unexpected error: %+v", batchResps[0].Error)
 	}
 	if batchResps[1].Error == nil || batchResps[1].Error.Code != rpc.PermissionDenied {
 		t.Fatalf("batch[1] after session deletion expected PermissionDenied, got %+v", batchResps[1].Error)
+	}
+
+	if batchResps[2].Error == nil || batchResps[2].Error.Code != rpc.PermissionDenied {
+		t.Fatal("revoked session still had access to private fields on a public method")
 	}
 
 	// 3. Immediate next HTTP call (0ms after logout/delete) with a fresh session deleted right before call must fail.

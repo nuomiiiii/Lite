@@ -15,6 +15,7 @@ import (
 	"github.com/nuomiiiii/lite/database/clients"
 	"github.com/nuomiiiii/lite/database/dbcore"
 	"github.com/nuomiiiii/lite/database/models"
+	"github.com/nuomiiiii/lite/pkg/config"
 	v2 "github.com/nuomiiiii/lite/protocol/v2"
 	"github.com/nuomiiiii/lite/utils/instancekey"
 	agent_runtime "github.com/nuomiiiii/lite/web/agent"
@@ -127,6 +128,14 @@ func TestPublicClientsSnapshotHidesNodeImmediately(t *testing.T) {
 		t.Fatalf("expected 0 SQLite queries on cached guest WS snapshot hits, got %d", got)
 	}
 
+	if err := config.Set("guest_show_load", false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Where("key = ?", "guest_show_load").Delete(&config.ConfigItem{}); config.InvalidateCache() })
+	restricted, err := getCachedWSClientsSnapshot(context.Background(), db, false, "")
+	if err != nil || strings.Contains(string(restricted), "22.5") || !strings.Contains(string(restricted), nodeUUID) {
+		t.Errorf("stale guest WS snapshot: %s, %v", restricted, err)
+	}
 	// 3. Admin toggles hidden = true via SaveClientForDispatch -> CacheGeneration bumps and guest snapshot hides at 0ms!
 	if _, err := clients.SaveClientForDispatch(map[string]any{"uuid": nodeUUID, "hidden": true}); err != nil {
 		t.Fatal(err)

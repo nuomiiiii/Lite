@@ -58,6 +58,17 @@ func serveThemeFile(c *gin.Context, themeID, relativePath string) {
 		c.Status(http.StatusNotFound)
 		return
 	}
+	if useAdaptedTheme(themeID, cleanPath) {
+		content, mimeType, ok := embeddedFileContent("bundledThemes/Lite-theme", cleanPath)
+		if !ok {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		setThemeStaticCacheHeaders(c, cleanPath)
+		applyThemeScriptWorkerPolicy(c, "/"+filepath.ToSlash(cleanPath), mimeType)
+		c.Data(http.StatusOK, mimeType, content)
+		return
+	}
 	localPath := filepath.Join(themeBasePath, cleanPath)
 	info, err := os.Stat(localPath)
 	if err != nil || info.IsDir() {
