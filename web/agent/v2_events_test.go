@@ -406,6 +406,77 @@ func TestEnqueueMCPEventTTLFollowsOperationDeadline(t *testing.T) {
 	}
 }
 
+func TestMCPTransferV2EventLifecycle(t *testing.T) {
+	v2EventMu.Lock()
+	original := v2EventQueues
+	v2EventQueues = make(map[string]*v2EventQueue)
+	v2EventMu.Unlock()
+	t.Cleanup(func() {
+		v2EventMu.Lock()
+		v2EventQueues = original
+		v2EventMu.Unlock()
+		SetExpiredV2ExecHandler(nil)
+	})
+
+	deadline := time.Now().UTC().Add(2 * time.Second)
+	ev1 := EnqueueV2Event("node-tr", v2.MethodAgentMCPTransfer, v2.MCPTransferParams{
+		TaskID:            "op_tr_1",
+		TransferID:        "tr_01",
+		LeaseID:           "ls_a",
+		OperationID:       "op_tr_1",
+		OperationDeadline: deadline,
+	})
+	ev2 := EnqueueV2Event("node-tr", v2.MethodAgentMCPTransfer, v2.MCPTransferParams{
+		TaskID:            "op_tr_2",
+		TransferID:        "tr_02",
+		LeaseID:           "ls_b",
+		OperationID:       "op_tr_2",
+		OperationDeadline: time.Now().UTC().Add(2 * time.Minute),
+	})
+	if ev1.ID == "" || ev2.ID == "" {
+		t.Fatal("transfer events were not queued")
+	}
+	if ttl := ev1.ExpiresAt.Sub(ev1.CreatedAt); ttl < time.Second || ttl > 3*time.Second {
+		t.Fatalf("transfer event ttl = %s, want around 2s", ttl)
+	}
+	if MCPTaskID(ev1) != "op_tr_1" || MCPEventLeaseID(ev1) != "ls_a" {
+		t.Fatalf("task=%q lease=%q", MCPTaskID(ev1), MCPEventLeaseID(ev1))
+	}
+
+	// Remove by task ID drops ev1 only.
+	RemoveV2EventsByTaskID("node-tr", "op_tr_1")
+	removedByLease := RemoveMCPWorkEventsByLeaseID("ls_b")
+	if len(removedByLease) != 1 || MCPTaskID(removedByLease[0].Event) != "op_tr_2" {
+		t.Fatalf("RemoveMCPWorkEventsByLeaseID removed = %#v", removedByLease)
+	}
+	if left := TakeV2Events("node-tr", nil, 8); len(left) != 0 {
+		t.Fatalf("expected empty queue, got %#v", left)
+	}
+
+	// Expired transfer event invokes expiredV2ExecHandler.
+	var expiredUUID, expiredTask string
+	SetExpiredV2ExecHandler(func(uuid, taskID string) {
+		expiredUUID = uuid
+		expiredTask = taskID
+	})
+	ev3 := EnqueueV2Event("node-tr", v2.MethodAgentMCPTransfer, v2.MCPTransferParams{
+		TaskID:      "op_tr_exp",
+		TransferID:  "tr_03",
+		LeaseID:     "ls_c",
+		OperationID: "op_tr_exp",
+	})
+	if ev3.ID == "" {
+		t.Fatal("ev3 was not queued")
+	}
+	v2EventMu.Lock()
+	v2EventQueues["node-tr"].events[0].ExpiresAt = time.Now().UTC().Add(-time.Second)
+	v2EventMu.Unlock()
+	SweepExpiredV2Events()
+	if expiredUUID != "node-tr" || expiredTask != "op_tr_exp" {
+		t.Fatalf("expired handler uuid=%q task=%q", expiredUUID, expiredTask)
+	}
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

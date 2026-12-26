@@ -27,6 +27,11 @@ import (
 
 // zipDirectoryExcluding 将 srcDir 打包为 dstZip，exclude 是绝对路径集合需要排除。
 // 实例密钥只以 zip 根目录 lite-instance.key 出现一次，内容来自当前实例密钥路径。
+func isTransientDataSubdir(rel string) bool {
+	top := strings.SplitN(filepath.ToSlash(rel), "/", 2)[0]
+	return top == ".uploading" || top == ".mcp_transfers"
+}
+
 func zipDirectoryExcluding(srcDir, dstZip string, exclude map[string]struct{}) error {
 	return zipDirectoryWithFiles(srcDir, dstZip, exclude, nil)
 }
@@ -95,6 +100,9 @@ func zipDirectoryWithFiles(srcDir, dstZip string, exclude map[string]struct{}, e
 		}
 		if rel == "." {
 			return nil
+		}
+		if info.IsDir() && isTransientDataSubdir(rel) {
+			return filepath.SkipDir
 		}
 		zipName := filepath.ToSlash(rel)
 		if _, replaced := extraFiles[zipName]; replaced {

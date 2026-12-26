@@ -3,6 +3,7 @@ package mcp
 import (
 	"encoding/base64"
 	"encoding/json"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,10 +26,11 @@ func (err toolError) Error() string { return err.message }
 func errTool(message string) error { return toolError{message: message} }
 
 var (
-	lookupAuthorizedNode = requireAuthorizedNode
-	mcpStartTerminal     = remote.StartMCPTerminal
-	mcpTerminalAgentUUID = remote.MCPTerminalAgentUUID
-	mcpWriteTerminal     = remote.WriteMCPTerminal
+	lookupAuthorizedNode   = requireAuthorizedNode
+	mcpStartTerminal       = remote.StartMCPTerminal
+	mcpTerminalAgentUUID   = remote.MCPTerminalAgentUUID
+	mcpWriteTerminal       = remote.WriteMCPTerminal
+	beforeReusedFileWaitFn func(opID string)
 )
 
 func toolDescriptors() []gin.H {
@@ -87,13 +89,32 @@ func toolDescriptors() []gin.H {
 		tool("file_move", "Move or rename a path", objectSchema(gin.H{"agent_uuid": agentUUID, "source": schema("source", "string", true), "destination": schema("destination", "string", true), "overwrite": schema("overwrite", "boolean", false), "idempotency_key": idem}, []string{"agent_uuid", "source", "destination", "idempotency_key"})),
 		tool("file_copy", "Copy a path", objectSchema(gin.H{"agent_uuid": agentUUID, "source": schema("source", "string", true), "destination": schema("destination", "string", true), "overwrite": schema("overwrite", "boolean", false), "idempotency_key": idem}, []string{"agent_uuid", "source", "destination", "idempotency_key"})),
 		tool("file_delete", "Delete a path", objectSchema(gin.H{"agent_uuid": agentUUID, "path": path, "recursive": schema("recursive", "boolean", true), "idempotency_key": idem}, []string{"agent_uuid", "path", "recursive", "idempotency_key"})),
-		tool("file_upload_begin", "Begin a chunked upload", objectSchema(gin.H{"agent_uuid": agentUUID, "path": path, "size": schema("size", "integer", true), "overwrite": schema("overwrite", "boolean", false), "idempotency_key": idem}, []string{"agent_uuid", "path", "size", "idempotency_key"})),
+		tool("file_upload_begin", "Begin a chunked upload (legacy inline mode; files over 8 MiB should use file_upload_prepare on v2+ agents)", objectSchema(gin.H{"agent_uuid": agentUUID, "path": path, "size": schema("size", "integer", true), "overwrite": schema("overwrite", "boolean", false), "idempotency_key": idem}, []string{"agent_uuid", "path", "size", "idempotency_key"})),
 		tool("file_upload_chunk", "Upload one base64 chunk, at most 1 MiB decoded. Later offsets may be sent before earlier ones.", objectSchema(gin.H{"agent_uuid": agentUUID, "upload_id": schema("upload_id", "string", true), "data": schema("data", "string", true), "offset": schema("offset", "integer", true), "chunk_index": schema("chunk_index", "integer", false), "sha256": schema("sha256", "string", false)}, []string{"agent_uuid", "upload_id", "data", "offset"})),
 		tool("file_upload_finish", "Finish a chunked upload", objectSchema(gin.H{"agent_uuid": agentUUID, "upload_id": schema("upload_id", "string", true)}, []string{"agent_uuid", "upload_id"})),
 		tool("file_upload_cancel", "Cancel a chunked upload", objectSchema(gin.H{"agent_uuid": agentUUID, "upload_id": schema("upload_id", "string", true)}, []string{"agent_uuid", "upload_id"})),
-		tool("file_download_begin", "Begin a chunked download", objectSchema(gin.H{"agent_uuid": agentUUID, "path": path}, []string{"agent_uuid", "path"})),
-		tool("file_download_read", "Read a download chunk of at most 1 MiB", objectSchema(gin.H{"download_id": schema("download_id", "string", true), "offset": schema("offset", "integer", false), "max_bytes": schema("max_bytes", "integer", false)}, []string{"download_id"})),
+		tool("file_download_begin", "Begin a chunked download (legacy inline mode; use file_download_prepare on v2+ agents for larger files)", objectSchema(gin.H{"agent_uuid": agentUUID, "path": path}, []string{"agent_uuid", "path"})),
+		tool("file_download_read", "Read a download chunk of at most 512 KiB", objectSchema(gin.H{"download_id": schema("download_id", "string", true), "offset": schema("offset", "integer", false), "max_bytes": schema("max_bytes", "integer", false)}, []string{"download_id"})),
 		tool("file_download_close", "Close a download", objectSchema(gin.H{"download_id": schema("download_id", "string", true)}, []string{"download_id"})),
+		tool("file_upload_prepare", "Prepare a binary HTTP chunked upload transfer (5 MiB chunks, up to 2 GiB)", objectSchema(gin.H{
+			"agent_uuid":      agentUUID,
+			"path":            path,
+			"size":            schema("size", "integer", true),
+			"overwrite":       schema("overwrite", "boolean", false),
+			"expected_sha256": schema("expected_sha256", "string", false),
+			"idempotency_key": schema("idempotency_key", "string", false),
+		}, []string{"agent_uuid", "path", "size"})),
+		tool("file_download_prepare", "Prepare a binary HTTP download transfer with Range support (up to 2 GiB)", objectSchema(gin.H{
+			"agent_uuid": agentUUID,
+			"path":       path,
+			"url_token":  schema("url_token", "boolean", false),
+		}, []string{"agent_uuid", "path"})),
+		tool("file_transfer_status", "Inspect an active or finished HTTP file transfer", objectSchema(gin.H{
+			"transfer_id": schema("transfer_id", "string", true),
+		}, []string{"transfer_id"})),
+		tool("file_transfer_cancel", "Cancel an active HTTP file transfer and remove temporary data", objectSchema(gin.H{
+			"transfer_id": schema("transfer_id", "string", true),
+		}, []string{"transfer_id"})),
 	}
 }
 
@@ -180,6 +201,14 @@ func callTool(c *gin.Context, lease models.MCPLease, name string, args map[strin
 		return fileDownloadFollowTool(lease, "file.download.read", args, now, false)
 	case "file_download_close":
 		return fileDownloadFollowTool(lease, "file.download.close", args, now, true)
+	case "file_upload_prepare":
+		return fileUploadPrepareTool(c, lease, args, now)
+	case "file_download_prepare":
+		return fileDownloadPrepareTool(c, lease, args, now)
+	case "file_transfer_status":
+		return fileTransferStatusTool(lease, stringArg(args, "transfer_id"))
+	case "file_transfer_cancel":
+		return fileTransferCancelTool(lease, stringArg(args, "transfer_id"))
 	default:
 		_ = c
 		return nil, errTool("unknown tool")
@@ -376,7 +405,16 @@ func readOutputTool(lease models.MCPLease, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	chunk, next, truncated := outputSlice(op.Output, intArg(args, "cursor"), intArg(args, "max_bytes"))
+	output := op.Output
+	if op.ToolName == "file.download.read" && op.FinishedAt != nil {
+		if transient, truncated, ok := peekTransientOutput(op.ID); ok {
+			output = transient
+			op.Truncated = op.Truncated || truncated
+		} else if op.State == opSucceeded && downloadReadOmitted(output) {
+			return nil, errTool("download chunk is no longer available; read it again")
+		}
+	}
+	chunk, next, truncated := outputSlice(output, intArg(args, "cursor"), intArg(args, "max_bytes"))
 	return gin.H{
 		"operation_id": op.ID,
 		"stdout":       chunk,
@@ -393,6 +431,20 @@ func cancelOperationTool(lease models.MCPLease, operationID string) (any, error)
 		return nil, err
 	}
 	now := time.Now().UTC()
+	if op.ToolName == "file.transfer.upload" || op.ToolName == "file.transfer.download" {
+		if op.FinishedAt == nil {
+			tr := findTransferByOperationID(lease.ID, op.ID)
+			if tr == nil {
+				return nil, errTool("transfer not found")
+			}
+			tr.cancelByClient()
+			op, err = loadOperation(lease.ID, operationID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return gin.H{"operation_id": op.ID, "status": op.State, "accepted_at": now.Format(time.RFC3339)}, nil
+	}
 	_ = database().Model(&op).Updates(map[string]any{"state": opCancelRequested}).Error
 	agent_runtime.DispatchV2Event(op.AgentUUID, v2.MethodAgentMCPCancel, v2.MCPCancelParams{
 		OperationID: op.ID,
@@ -544,10 +596,60 @@ func terminalCloseTool(lease models.MCPLease, id string) (any, error) {
 	return gin.H{"terminal_id": id, "closed": true}, nil
 }
 
+const (
+	defaultMCPDownloadChunkBytes int64 = 512 << 10
+	maxMCPDownloadChunkBytes     int64 = 512 << 10
+	maxExactJSONInt64            int64 = (1 << 53) - 1
+)
+
 func fileTool(lease models.MCPLease, fileType string, args map[string]any, now time.Time, mutating bool) (any, error) {
-	node, err := requireAuthorizedNode(lease, stringArg(args, "agent_uuid"))
+	node, err := lookupAuthorizedNode(lease, stringArg(args, "agent_uuid"))
 	if err != nil {
 		return nil, err
+	}
+	offsetArg, err := optionalInt64Arg(args, "offset")
+	if err != nil {
+		return nil, err
+	}
+	cursorArg, err := optionalInt64Arg(args, "cursor")
+	if err != nil {
+		return nil, err
+	}
+	if offsetArg > math.MaxInt64-cursorArg {
+		return nil, errTool("offset is out of range")
+	}
+	combinedOffset := offsetArg + cursorArg
+	limitArg, err := optionalInt64Arg(args, "limit")
+	if err != nil {
+		return nil, err
+	}
+	maxBytesArg, err := optionalInt64Arg(args, "max_bytes")
+	if err != nil {
+		return nil, err
+	}
+	sizeArg, err := optionalInt64Arg(args, "size")
+	if err != nil {
+		return nil, err
+	}
+	chunkIndexArg, err := optionalInt64Arg(args, "chunk_index")
+	if err != nil {
+		return nil, err
+	}
+	if fileType == "file.upload.start" {
+		if !hasArg(args, "size") {
+			return nil, errTool("size is required")
+		}
+		if sizeArg > mcpTransferMaxFileBytes {
+			return nil, errTool("file exceeds the 2 GiB transfer limit")
+		}
+		if agentSupportsMCPTransfer(node) && sizeArg > mcpLegacyMaxFileBytes {
+			return nil, errTool("inline chunked upload is limited to 8 MiB on this agent; use file_upload_prepare instead")
+		}
+	}
+	if fileType == "file.download.read" {
+		if maxBytesArg <= 0 || maxBytesArg > maxMCPDownloadChunkBytes {
+			maxBytesArg = defaultMCPDownloadChunkBytes
+		}
 	}
 	deadline := now.Add(45 * time.Second)
 	if deadline.After(lease.ExpiresAt) {
@@ -559,7 +661,7 @@ func fileTool(lease models.MCPLease, fileType string, args map[string]any, now t
 			if !hasArg(args, "offset") && !hasArg(args, "chunk_index") {
 				return nil, errTool("offset is required")
 			}
-			idem = fileChunkIdempotencyKey(fileType, stringArg(args, "upload_id"), intArg(args, "offset"), intArg(args, "chunk_index"))
+			idem = fileChunkIdempotencyKey(fileType, stringArg(args, "upload_id"), offsetArg, chunkIndexArg)
 		} else if fileType == "file.upload.finish" || fileType == "file.upload.cancel" {
 			idem = fileType + ":" + stringArg(args, "upload_id") + ":" + hashToken(rawStringArg(args, "data")+stringArg(args, "sha256"))
 		} else if fileType == "file.download.close" {
@@ -586,10 +688,10 @@ func fileTool(lease models.MCPLease, fileType string, args map[string]any, now t
 		"encoding":    stringArg(args, "encoding"),
 		"overwrite":   boolArg(args),
 		"recursive":   boolArgNamed(args, "recursive"),
-		"offset":      intArg(args, "offset") + intArg(args, "cursor"),
-		"limit":       intArg(args, "limit"),
-		"max_bytes":   intArg(args, "max_bytes"),
-		"size":        intArg(args, "size"),
+		"offset":      combinedOffset,
+		"limit":       limitArg,
+		"max_bytes":   maxBytesArg,
+		"size":        sizeArg,
 	}
 	digest := requestDigest(request)
 	op, reused, err := createOperation(lease, node.UUID, fileType, idem, digest, deadline)
@@ -599,6 +701,7 @@ func fileTool(lease models.MCPLease, fileType string, args map[string]any, now t
 	request["id"] = fileRequestID(op.ID)
 	payload, _ := json.Marshal(request)
 	if !reused {
+		wait := waitOperation(op.ID)
 		params := v2.MCPFileParams{
 			TaskID:                 op.ID,
 			LeaseID:                lease.ID,
@@ -608,38 +711,69 @@ func fileTool(lease models.MCPLease, fileType string, args map[string]any, now t
 			OperationDeadline:      deadline,
 			ExecutionLeaseDeadline: minTime(deadline, lease.ExpiresAt, now.Add(15*time.Second)),
 		}
-		if !dispatchMCPFile(node.UUID, params) {
+		if !dispatchMCPFileFn(node.UUID, params) {
 			expireOperation(op.ID, "the file request could not be delivered")
 			return nil, errTool("the file request could not be delivered")
 		}
 		markOperationRunning(op.ID)
-	}
-	wait := waitOperation(op.ID)
-	select {
-	case <-wait:
-	case <-time.After(25 * time.Second):
+		select {
+		case <-wait:
+		case <-time.After(25 * time.Second):
+		}
+	} else if op.FinishedAt == nil {
+		if beforeReusedFileWaitFn != nil {
+			beforeReusedFileWaitFn(op.ID)
+		}
+		// Register the waiter BEFORE re-reading the DB so any completion that
+		// happens after the re-read is guaranteed to close this channel; if
+		// the operation already finished before the re-read, remove the waiter.
+		wait := waitOperation(op.ID)
+		current, loadErr := loadOperation(lease.ID, op.ID)
+		if loadErr == nil && current.FinishedAt != nil {
+			clearOperationWaiter(op.ID, wait)
+		} else {
+			select {
+			case <-wait:
+			case <-time.After(25 * time.Second):
+			}
+		}
 	}
 	updated, err := loadOperation(lease.ID, op.ID)
 	if err != nil {
 		return nil, err
+	}
+	rawOutput := updated.Output
+	truncated := updated.Truncated
+	if fileType == "file.download.read" {
+		if transient, transientTruncated, ok := takeTransientOutput(op.ID); ok {
+			rawOutput = transient
+			truncated = truncated || transientTruncated
+		}
+	}
+	if truncated {
+		return nil, errTool("file operation output was truncated; reduce max_bytes or use file_download_prepare")
 	}
 	result := gin.H{
 		"operation_id": updated.ID,
 		"status":       updated.State,
 		"exit_code":    updated.ExitCode,
 	}
-	if updated.Output != "" {
+	if rawOutput != "" {
 		var parsed any
-		if json.Unmarshal([]byte(updated.Output), &parsed) == nil {
+		if json.Unmarshal([]byte(rawOutput), &parsed) == nil {
 			result["result"] = parsed
 		} else {
-			result["result"] = updated.Output
+			result["result"] = rawOutput
 		}
 	}
 	return result, nil
 }
 
 func fileDownloadBeginTool(lease models.MCPLease, args map[string]any, now time.Time) (any, error) {
+	node, err := lookupAuthorizedNode(lease, stringArg(args, "agent_uuid"))
+	if err != nil {
+		return nil, err
+	}
 	id, err := newID("dl_")
 	if err != nil {
 		return nil, err
@@ -649,8 +783,37 @@ func fileDownloadBeginTool(lease models.MCPLease, args map[string]any, now time.
 	if err != nil {
 		return nil, err
 	}
-	rememberDownload(lease.ID, stringArg(args, "agent_uuid"), id, lease.ExpiresAt)
+	if agentSupportsMCPTransfer(node) {
+		if size, ok := extractFileResultSize(result); ok && size > mcpLegacyMaxFileBytes {
+			closeArgs := map[string]any{
+				"agent_uuid":  node.UUID,
+				"download_id": id,
+			}
+			_, _ = fileTool(lease, "file.download.close", closeArgs, time.Now().UTC(), true)
+			return nil, errTool("inline chunked download is limited to 8 MiB on this agent; use file_download_prepare instead")
+		}
+	}
+	rememberDownload(lease.ID, node.UUID, id, lease.ExpiresAt)
 	return result, nil
+}
+
+func extractFileResultSize(result any) (int64, bool) {
+	top, ok := result.(gin.H)
+	if !ok {
+		return 0, false
+	}
+	inner, ok := top["result"].(map[string]any)
+	if !ok {
+		return 0, false
+	}
+	if data, ok := inner["data"].(map[string]any); ok {
+		inner = data
+	}
+	val, err := optionalInt64Arg(inner, "size")
+	if err != nil || !hasArg(inner, "size") {
+		return 0, false
+	}
+	return val, true
 }
 
 func fileDownloadFollowTool(lease models.MCPLease, fileType string, args map[string]any, now time.Time, mutating bool) (any, error) {
@@ -689,7 +852,13 @@ func rememberDownload(leaseID, agentUUID, downloadID string, expiresAt time.Time
 	if leaseID == "" || downloadID == "" || agentUUID == "" {
 		return
 	}
+	now := time.Now().UTC()
 	mcpDLMu.Lock()
+	for k, existing := range mcpDLs {
+		if !existing.ExpiresAt.After(now) {
+			delete(mcpDLs, k)
+		}
+	}
 	mcpDLs[downloadKey(leaseID, downloadID)] = mcpDownloadRef{
 		LeaseID:   leaseID,
 		AgentUUID: agentUUID,
@@ -699,10 +868,16 @@ func rememberDownload(leaseID, agentUUID, downloadID string, expiresAt time.Time
 }
 
 func lookupDownload(leaseID, downloadID string) (mcpDownloadRef, error) {
+	key := downloadKey(leaseID, downloadID)
+	now := time.Now().UTC()
 	mcpDLMu.Lock()
-	ref, ok := mcpDLs[downloadKey(leaseID, downloadID)]
+	ref, ok := mcpDLs[key]
+	if ok && (ref.AgentUUID == "" || now.After(ref.ExpiresAt)) {
+		delete(mcpDLs, key)
+		ok = false
+	}
 	mcpDLMu.Unlock()
-	if !ok || ref.AgentUUID == "" || time.Now().UTC().After(ref.ExpiresAt) {
+	if !ok {
 		return mcpDownloadRef{}, errTool("download session not found")
 	}
 	return ref, nil
@@ -711,6 +886,30 @@ func lookupDownload(leaseID, downloadID string) (mcpDownloadRef, error) {
 func forgetDownload(leaseID, downloadID string) {
 	mcpDLMu.Lock()
 	delete(mcpDLs, downloadKey(leaseID, downloadID))
+	mcpDLMu.Unlock()
+}
+
+func forgetLeaseDownloads(leaseID string) {
+	leaseID = strings.TrimSpace(leaseID)
+	if leaseID == "" {
+		return
+	}
+	mcpDLMu.Lock()
+	for k, ref := range mcpDLs {
+		if ref.LeaseID == leaseID {
+			delete(mcpDLs, k)
+		}
+	}
+	mcpDLMu.Unlock()
+}
+
+func pruneExpiredDownloads(now time.Time) {
+	mcpDLMu.Lock()
+	for k, ref := range mcpDLs {
+		if ref.AgentUUID == "" || !ref.ExpiresAt.After(now) {
+			delete(mcpDLs, k)
+		}
+	}
 	mcpDLMu.Unlock()
 }
 
@@ -728,8 +927,50 @@ func hasArg(args map[string]any, key string) bool {
 	return ok
 }
 
-func fileChunkIdempotencyKey(fileType, uploadID string, offset, chunkIndex int) string {
-	return fileType + ":" + uploadID + ":" + strconv.Itoa(offset) + ":" + strconv.Itoa(chunkIndex)
+func fileChunkIdempotencyKey(fileType, uploadID string, offset, chunkIndex int64) string {
+	return fileType + ":" + uploadID + ":" + strconv.FormatInt(offset, 10) + ":" + strconv.FormatInt(chunkIndex, 10)
+}
+
+func optionalInt64Arg(args map[string]any, key string) (int64, error) {
+	raw, ok := args[key]
+	if !ok || raw == nil {
+		return 0, nil
+	}
+	switch v := raw.(type) {
+	case int:
+		if v < 0 {
+			return 0, errTool(key + " must be a non-negative integer")
+		}
+		return int64(v), nil
+	case int32:
+		if v < 0 {
+			return 0, errTool(key + " must be a non-negative integer")
+		}
+		return int64(v), nil
+	case int64:
+		if v < 0 {
+			return 0, errTool(key + " must be a non-negative integer")
+		}
+		return v, nil
+	case uint64:
+		if v > math.MaxInt64 {
+			return 0, errTool(key + " is out of range")
+		}
+		return int64(v), nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < 0 || v > float64(maxExactJSONInt64) {
+			return 0, errTool(key + " must be a non-negative integer")
+		}
+		return int64(v), nil
+	case json.Number:
+		parsed, err := v.Int64()
+		if err != nil || parsed < 0 {
+			return 0, errTool(key + " must be a non-negative integer")
+		}
+		return parsed, nil
+	default:
+		return 0, errTool(key + " must be a non-negative integer")
+	}
 }
 
 func intArg(args map[string]any, key string) int {
