@@ -17,7 +17,7 @@ func (c rpcClient) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var object map[string]any
+	var object map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &object); err != nil {
 		return nil, err
 	}

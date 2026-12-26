@@ -1,0 +1,216 @@
+diff --git a/index.html b/index.html
+index e44b956..a64ef3b 100644
+--- a/index.html
++++ b/index.html
+@@ -1,6 +1,7 @@
+ <!DOCTYPE html>
+ <html lang="en">
+   <head>
++    <meta name="lite-guest-visibility" content="1" />
+     <meta charset="UTF-8" />
+     <link rel="shortcut icon" href="/favicon.png?v=lite-icon-0e86dd" type="image/png" />
+     <meta name="description" content="轻量.Lite丨更适合MJJ的养老探针" />
+diff --git a/src/components/admin/SettingsChrome.tsx b/src/components/admin/SettingsChrome.tsx
+index c445bc4..4fa1cba 100644
+--- a/src/components/admin/SettingsChrome.tsx
++++ b/src/components/admin/SettingsChrome.tsx
+@@ -290,6 +290,7 @@ export function SettingsSwitchRow({
+       border={border}
+       action={
+         <Switch
++          slotProps={{ input: { "aria-label": typeof title === "string" ? title : undefined } }}
+           checked={checked}
+           disabled={disabled}
+           onChange={(_, next) => onChange(next)}
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+index 27849c8..55a10dd 100644
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -2582,6 +2582,15 @@
+       "favicon_upload_hint": "Selecting an image uploads it immediately. Maximum 5 MB. You may need to refresh or clear the browser cache to see the new icon.",
+       "generate_link": "Generate link",
+       "got_it": "Got it",
++      "guest_help": "These settings apply to the public page and API. Keep hidden details out of names, tags and public notes.",
++      "guest_section": "Visible to guests",
++      "guest_show_bandwidth": "Plan bandwidth",
++      "guest_show_expiry": "Expiration and auto-renewal",
++      "guest_show_hardware": "Hardware and operating system",
++      "guest_show_load": "Live and historical load and network speeds",
++      "guest_show_price": "Price and billing cycle",
++      "guest_show_return_route": "Return routes",
++      "guest_show_traffic": "Traffic usage, limits and reset times",
+       "heading": "Site settings",
+       "heading_description": "Manage site information, access, and data backups.",
+       "load_error": "Unable to load site settings right now.",
+diff --git a/src/i18n/locales/ja_JP.json b/src/i18n/locales/ja_JP.json
+index 77e67e7..dc0a5c1 100644
+--- a/src/i18n/locales/ja_JP.json
++++ b/src/i18n/locales/ja_JP.json
+@@ -2582,6 +2582,15 @@
+       "favicon_upload_hint": "画像を選ぶとすぐにアップロードされます。最大 5 MB。新しいアイコンはページの再読み込みやキャッシュの削除後に表示される場合があります。",
+       "generate_link": "リンクを生成",
+       "got_it": "了解",
++      "guest_help": "公開ページと API に適用されます。非公開の情報は名前、タグ、公開メモに記載しないでください。",
++      "guest_section": "ゲストに表示する情報",
++      "guest_show_bandwidth": "プランの帯域幅",
++      "guest_show_expiry": "有効期限と自動更新",
++      "guest_show_hardware": "ハードウェアと OS",
++      "guest_show_load": "現在と過去の負荷、通信速度",
++      "guest_show_price": "料金と請求周期",
++      "guest_show_return_route": "復路",
++      "guest_show_traffic": "通信量、上限、リセット日時",
+       "heading": "サイト設定",
+       "heading_description": "サイト情報、アクセス方法、データのバックアップを管理します。",
+       "load_error": "サイト設定を読み込めませんでした。",
+diff --git a/src/i18n/locales/zh_CN.json b/src/i18n/locales/zh_CN.json
+index 58f6829..e2a0537 100644
+--- a/src/i18n/locales/zh_CN.json
++++ b/src/i18n/locales/zh_CN.json
+@@ -2582,6 +2582,15 @@
+       "favicon_upload_hint": "选择图片后直接上传，最大 5 MB。图标可能需要刷新页面或清除浏览器缓存后显示。",
+       "generate_link": "生成链接",
+       "got_it": "知道了",
++      "guest_help": "开关同时控制公开页面和 API。请勿在名称、标签或公开备注中重复填写隐藏信息。",
++      "guest_section": "访客可见信息",
++      "guest_show_bandwidth": "套餐带宽",
++      "guest_show_expiry": "到期时间与自动续费",
++      "guest_show_hardware": "硬件配置与操作系统",
++      "guest_show_load": "实时与历史负载、网络速率",
++      "guest_show_price": "账单价格与计费周期",
++      "guest_show_return_route": "回程线路",
++      "guest_show_traffic": "流量用量、限额与重置时间",
+       "heading": "站点设置",
+       "heading_description": "管理站点信息、访问方式与数据备份。",
+       "load_error": "暂时无法加载站点设置。",
+diff --git a/src/i18n/locales/zh_TW.json b/src/i18n/locales/zh_TW.json
+index 8eaaabe..cb86951 100644
+--- a/src/i18n/locales/zh_TW.json
++++ b/src/i18n/locales/zh_TW.json
+@@ -2582,6 +2582,15 @@
+       "favicon_upload_hint": "選取圖片後將自動上傳（上限 5 MB），更新後請重新整理頁面或清除瀏覽器快取。",
+       "generate_link": "建立連結",
+       "got_it": "好的",
++      "guest_help": "設定同時適用於公開頁面和 API。請勿在名稱、標籤或公開備註中重複填寫隱藏資訊。",
++      "guest_section": "訪客可見資訊",
++      "guest_show_bandwidth": "方案頻寬",
++      "guest_show_expiry": "到期時間與自動續訂",
++      "guest_show_hardware": "硬體配置與作業系統",
++      "guest_show_load": "即時與歷史負載、網路速率",
++      "guest_show_price": "帳單價格與計費週期",
++      "guest_show_return_route": "回程線路",
++      "guest_show_traffic": "流量用量、上限與重設時間",
+       "heading": "網站設定",
+       "heading_description": "管理網站資訊、存取方式、嵌入自訂程式碼與資料備份。",
+       "load_error": "暫時無法載入網站設定。",
+diff --git a/src/pages/admin/auditLogMessage.ts b/src/pages/admin/auditLogMessage.ts
+index af21f22..21b7842 100644
+--- a/src/pages/admin/auditLogMessage.ts
++++ b/src/pages/admin/auditLogMessage.ts
+@@ -39,6 +39,13 @@ const SETTING_LABEL: Record<string, string> = {
+   o_auth_provider: "settings.sso.provider",
+   private_site: "settings.site.private_site",
+   script_domain: "settings.site.script_domain_label",
++  guest_show_hardware: "settings.site.guest_show_hardware",
++  guest_show_load: "settings.site.guest_show_load",
++  guest_show_return_route: "settings.site.guest_show_return_route",
++  guest_show_bandwidth: "settings.site.guest_show_bandwidth",
++  guest_show_traffic: "settings.site.guest_show_traffic",
++  guest_show_price: "settings.site.guest_show_price",
++  guest_show_expiry: "settings.site.guest_show_expiry",
+   send_ip_addr_to_guest: "settings.site.send_ip_addr_to_guest",
+   session_ttl_seconds: "account.auto_logout",
+   sitename: "settings.site.name",
+diff --git a/src/pages/admin/settings/site.tsx b/src/pages/admin/settings/site.tsx
+index cbea468..5b12b35 100644
+--- a/src/pages/admin/settings/site.tsx
++++ b/src/pages/admin/settings/site.tsx
+@@ -486,6 +486,16 @@ function BasicInfoPanel({
+   );
+ }
+
++const guestFields = [
++  "guest_show_hardware",
++  "guest_show_load",
++  "guest_show_return_route",
++  "guest_show_bandwidth",
++  "guest_show_traffic",
++  "guest_show_price",
++  "guest_show_expiry",
++] as const;
++
+ function AccessPanel({
+   open,
+   conceal = false,
+@@ -507,7 +517,7 @@ function AccessPanel({
+   const [savingKey, setSavingKey] = useState("");
+
+   const saveSwitch = async (key: string, value: boolean) => {
+-    const previous = Boolean(settings[key]);
++    const previous = settings[key] ?? key.startsWith("guest_show_");
+     setSavingKey(key);
+     setSettings((current: any) => ({ ...current, [key]: value }));
+     try {
+@@ -532,18 +542,30 @@ function AccessPanel({
+         title={t("settings.site.private_site")}
+         description={t("settings.site.private_site_help", "开启后，访客需要登录或临时链接访问")}
+         checked={Boolean(settings.private_site)}
+-        disabled={savingKey === "private_site"}
++        disabled={Boolean(savingKey)}
+         onChange={(next) => void saveSwitch("private_site", next)}
+       />
++      <Typography sx={{ fontSize: 14, fontWeight: 600, mt: 2 }}>{t("settings.site.guest_section")}</Typography>
++      <Typography sx={{ fontSize: 12, color: "text.secondary" }}>{t("settings.site.guest_help")}</Typography>
+       <SettingsSwitchRow
+         icon={<Globe size={21} />}
+         title={t("settings.site.send_ip_addr_to_guest")}
+         description={t("settings.site.send_ip_guest_help", "例如 9.*.*.*，实际展示由主题决定")}
+         checked={Boolean(settings.send_ip_addr_to_guest)}
+-        disabled={savingKey === "send_ip_addr_to_guest"}
++        disabled={Boolean(savingKey)}
+         onChange={(next) => void saveSwitch("send_ip_addr_to_guest", next)}
+-        border={false}
+       />
++      {guestFields.map((key, index) => (
++        <SettingsSwitchRow
++          key={key}
++          icon={<Devices size={21} />}
++          title={t(`settings.site.${key}`)}
++          checked={settings[key] ?? true}
++          disabled={Boolean(savingKey)}
++          onChange={(next) => void saveSwitch(key, next)}
++          border={index < guestFields.length - 1}
++        />
++      ))}
+       <Typography sx={{ fontSize: 12, color: "text.secondary", mb: 1, mt: 0.5 }}>
+         {t("settings.site.switch_saves_immediately", "开关修改后立即保存。")}
+       </Typography>
+diff --git a/src/utils/dashboard.ts b/src/utils/dashboard.ts
+index 7788da2..ea0672b 100644
+--- a/src/utils/dashboard.ts
++++ b/src/utils/dashboard.ts
+@@ -317,6 +317,7 @@ export function shortDashboardDay(day: string, locale: string): string {
+   const parsed = new Date(`${day}T00:00:00+08:00`);
+   if (Number.isNaN(parsed.getTime())) return day;
+   return new Intl.DateTimeFormat(locale, {
++    timeZone: "Asia/Shanghai",
+     month: "numeric",
+     day: "numeric",
+   }).format(parsed);
+diff --git a/tests/settingsSheets.test.ts b/tests/settingsSheets.test.ts
+index e034ef0..f88a7cd 100644
+--- a/tests/settingsSheets.test.ts
++++ b/tests/settingsSheets.test.ts
+@@ -12,6 +12,13 @@ const api = readFileSync("src/lib/api.ts", "utf8");
+ const accountContext = readFileSync("src/contexts/AccountContext.tsx", "utf8");
+ const signOn = readFileSync("src/pages/admin/settings/sign-on.tsx", "utf8");
+
++test("access settings offer individual guest permissions", () => {
++  for (const group of ["hardware", "load", "return_route", "bandwidth", "traffic", "price", "expiry"]) {
++    assert.ok(site.includes("guest_show_" + group), group);
++  }
++  assert.match(site, /send_ip_addr_to_guest/);
++});
++
+ test("settings sheets keep overlay motion and do not lock page scroll", () => {
+   assert.match(sheet, /disableScrollLock/);
+   assert.match(sheet, /keepMounted/);

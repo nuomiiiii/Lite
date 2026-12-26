@@ -1,6 +1,7 @@
 package jsonrpc
 
 import (
+	"net/netip"
 	"strings"
 	"time"
 
@@ -147,11 +148,15 @@ func toThemeNode(node models.Client) ThemeNode {
 
 func redactGuestThemeClient(node models.Client, sendIPAddr bool) models.Client {
 	if sendIPAddr {
-		if node.IPv4 != "" {
+		if ip, err := netip.ParseAddr(node.IPv4); err == nil && ip.Is4() {
 			node.IPv4 = strings.Split(node.IPv4, ".")[0] + ".*.*.*"
+		} else {
+			node.IPv4 = ""
 		}
-		if node.IPv6 != "" {
+		if ip, err := netip.ParseAddr(node.IPv6); err == nil && ip.Is6() && !ip.Is4In6() {
 			node.IPv6 = strings.Split(node.IPv6, ":")[0] + ":*:*:*:*:*:*:*"
+		} else {
+			node.IPv6 = ""
 		}
 	} else {
 		node.IPv4 = ""

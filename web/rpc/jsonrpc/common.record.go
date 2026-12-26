@@ -11,7 +11,9 @@ import (
 	"github.com/nuomiiiii/lite/database/models"
 	recordsdb "github.com/nuomiiiii/lite/database/records"
 	"github.com/nuomiiiii/lite/database/tasks"
+	"github.com/nuomiiiii/lite/pkg/config"
 	"github.com/nuomiiiii/lite/pkg/rpc"
+	"github.com/nuomiiiii/lite/web/visibility"
 )
 
 func init() {
@@ -136,13 +138,13 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 					total += len(grouped[name])
 				}
 			}
-			return struct {
+			return visibility.Records(config.EffectiveVisibility(isLoginFromCtx(ctx)), struct {
 				Count    int                     `json:"count"`
 				Records  map[string][]flatRecord `json:"records"`
 				LoadType string                  `json:"load_type"`
 				From     time.Time               `json:"from"`
 				To       time.Time               `json:"to"`
-			}{Count: total, Records: grouped, LoadType: params.LoadType, From: startTime.UTC(), To: endTime.UTC()}, nil
+			}{Count: total, Records: grouped, LoadType: params.LoadType, From: startTime.UTC(), To: endTime.UTC()})
 		}
 		// default: return full records, grouped by client
 		grouped := make(map[string][]models.Record)
@@ -167,12 +169,12 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 				total += len(grouped[name])
 			}
 		}
-		return struct {
+		return visibility.Records(config.EffectiveVisibility(isLoginFromCtx(ctx)), struct {
 			Count   int                        `json:"count"`
 			Records map[string][]models.Record `json:"records"`
 			From    time.Time                  `json:"from"`
 			To      time.Time                  `json:"to"`
-		}{Count: total, Records: grouped, From: startTime.UTC(), To: endTime.UTC()}, nil
+		}{Count: total, Records: grouped, From: startTime.UTC(), To: endTime.UTC()})
 
 	case "ping":
 		taskId := params.TaskID

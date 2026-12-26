@@ -612,6 +612,9 @@ func localThemeFallback() string {
 // EnsureBundledThemes performs the one-time transition from the former
 // inseparable default frontend to managed public themes.
 func EnsureBundledThemes() error {
+	if !adaptedTheme() {
+		return fmt.Errorf("missing bundled Lite-theme 1.3.1 with visibility support, run bash scripts/build-frontend.sh before building the server")
+	}
 	migrated, err := config.GetAs[int](themeBundleMigrationKey, 0)
 	if err != nil {
 		return err
@@ -636,7 +639,8 @@ func EnsureBundledThemes() error {
 	// selected an unrelated custom theme keeps that choice.
 	if migrated >= 1 && migrated < currentThemeBundleMigration {
 		switchToLiteDefault := currentTheme == LegacyPublicTheme || currentTheme == LegacyDefaultTheme || currentTheme == LegacyLiteTheme || currentTheme == DefaultTheme
-		if switchToLiteDefault || IsLocalThemeUsable(DefaultTheme) {
+		installed := localThemeVersion(DefaultTheme)
+		if (switchToLiteDefault || IsLocalThemeUsable(DefaultTheme)) && (installed == "" || themeVersionNewer(embeddedThemeVersion("bundledThemes/Lite-theme"), installed)) {
 			if err := installEmbeddedThemeWithReplace("bundledThemes/Lite-theme", DefaultTheme, true); err != nil {
 				return fmt.Errorf("install bundled Lite-Theme: %w", err)
 			}
@@ -684,7 +688,7 @@ func indexTemplateSourceIdentity(privateApplication bool, themeID, targetFile st
 	if privateApplication {
 		return "embedded:systemUI", true
 	}
-	if IsLocalThemeUsable(themeID) {
+	if IsLocalThemeUsable(themeID) && !useAdaptedTheme(themeID, targetFile) {
 		localPath := filepath.Join(DataDir, ThemesDir, themeID, filepath.FromSlash(targetFile))
 		info, err := os.Stat(localPath)
 		if err != nil || info.IsDir() {
@@ -713,7 +717,7 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 	}
 
 	getPublicFileContent := func(themeID, relativePath string) ([]byte, string, bool) {
-		if IsLocalThemeUsable(themeID) {
+		if IsLocalThemeUsable(themeID) && !useAdaptedTheme(themeID, relativePath) {
 			return localThemeFileContent(themeID, relativePath)
 		}
 		return embeddedFileContent("bundledThemes/Lite-theme", relativePath)

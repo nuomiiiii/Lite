@@ -2,7 +2,6 @@ package jsonrpc
 
 import (
 	"context"
-	"strings"
 
 	"github.com/nuomiiiii/lite/database/accounts"
 	"github.com/nuomiiiii/lite/pkg/config"
@@ -55,7 +54,7 @@ func Dispatch(ctx context.Context, meta *rpc.ContextMeta, req *rpc.JsonRpcReques
 
 		return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "Permission denied", nil)
 	}
-	if adminSessionRejected(meta, req.Method) {
+	if adminSessionRejected(meta) {
 		return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "session expired", nil)
 	}
 
@@ -64,8 +63,8 @@ func Dispatch(ctx context.Context, meta *rpc.ContextMeta, req *rpc.JsonRpcReques
 
 // adminSessionRejected rejects a human administrator whose login session is gone.
 // API keys are unchanged here. Internal calls have no session token and stay allowed.
-func adminSessionRejected(meta *rpc.ContextMeta, method string) bool {
-	if meta == nil || meta.Principal == nil || !strings.HasPrefix(method, "admin:") {
+func adminSessionRejected(meta *rpc.ContextMeta) bool {
+	if meta == nil || meta.Principal == nil || !meta.Principal.HasRole(rpc.RoleAdmin) {
 		return false
 	}
 	if meta.Principal.IsAPIKey || meta.Principal.Type == rpc.PrincipalAPIKey {

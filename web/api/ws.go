@@ -16,8 +16,11 @@ import (
 	"github.com/nuomiiiii/lite/database/dbcore"
 	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/database/trafficledger"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/pkg/rpc"
 	v2 "github.com/nuomiiiii/lite/protocol/v2"
 	agent_runtime "github.com/nuomiiiii/lite/web/agent"
+	"github.com/nuomiiiii/lite/web/visibility"
 	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 )
@@ -25,10 +28,11 @@ import (
 const wsClientsSnapshotTTL = 500 * time.Millisecond
 
 type wsClientsSnapshotKey struct {
-	db       *gorm.DB
-	cacheGen uint64
-	isLogin  bool
-	group    string
+	db         *gorm.DB
+	cacheGen   uint64
+	visibility config.Visibility
+	isLogin    bool
+	group      string
 }
 
 type wsClientsSnapshotEntry struct {
@@ -145,10 +149,11 @@ func buildWSClientsPayload(ctx context.Context, db *gorm.DB, isLogin bool, group
 func getCachedWSClientsSnapshot(ctx context.Context, db *gorm.DB, isLogin bool, group string) ([]byte, error) {
 	cacheGen := clients.CacheGeneration()
 	key := wsClientsSnapshotKey{
-		db:       db,
-		cacheGen: cacheGen,
-		isLogin:  isLogin,
-		group:    group,
+		db:         db,
+		cacheGen:   cacheGen,
+		visibility: config.EffectiveVisibility(isLogin),
+		isLogin:    isLogin,
+		group:      group,
 	}
 	now := time.Now()
 
@@ -159,7 +164,7 @@ func getCachedWSClientsSnapshot(ctx context.Context, db *gorm.DB, isLogin bool, 
 	}
 	wsSnapshotMu.RUnlock()
 
-	sfKey := fmt.Sprintf("%p|%d|%t|%s", db, cacheGen, isLogin, group)
+	sfKey := fmt.Sprintf("%p|%d|%t|%v|%s", db, cacheGen, isLogin, key.visibility, group)
 	val, err, _ := wsSnapshotFlight.Do(sfKey, func() (any, error) {
 		checkNow := time.Now()
 		wsSnapshotMu.RLock()
@@ -170,7 +175,11 @@ func getCachedWSClientsSnapshot(ctx context.Context, db *gorm.DB, isLogin bool, 
 		wsSnapshotMu.RUnlock()
 
 		resp := buildWSClientsPayload(ctx, db, isLogin, group, "")
-		encoded, marshalErr := json.Marshal(gin.H{"status": "success", "data": resp})
+		filtered, projectionErr := visibility.Records(key.visibility, resp)
+		if projectionErr != nil {
+			return nil, fmt.Errorf("invalid report")
+		}
+		encoded, marshalErr := json.Marshal(gin.H{"status": "success", "data": filtered})
 		if marshalErr != nil {
 			return nil, marshalErr
 		}
@@ -213,11 +222,21 @@ func GetClients(c *gin.Context) {
 	}
 	defer conn.Close()
 
-	// 初始化用户信息
-	session, _ := c.Cookie("session_token")
-	isLogin := false
-	if _, err = accounts.GetUserBySession(session); err == nil {
-		isLogin = true
+	initial := GetPrincipal(c)
+	if initial == nil {
+		initial = IdentifyPrincipal(c)
+	}
+	// This endpoint grants full snapshots only to a logged-in user, even
+	// when an API key was also supplied and took precedence at the handshake.
+	isLogin := initial.Type == rpc.PrincipalUser
+	var additionalUser *rpc.Principal
+	if initial.Type == rpc.PrincipalAPIKey {
+		if session, err := c.Cookie("session_token"); err == nil && session != "" {
+			if user, err := accounts.GetUserBySession(session); err == nil {
+				additionalUser = rpc.NewUserPrincipal(user.UUID)
+				isLogin = true
+			}
+		}
 	}
 	group := strings.TrimSpace(c.Query("group"))
 
@@ -226,6 +245,14 @@ func GetClients(c *gin.Context) {
 		_, data, err := conn.ReadMessage()
 		if err != nil {
 			return
+		}
+		if !WebSocketPrincipalValid(c, initial) || (additionalUser != nil && !WebSocketPrincipalValid(c, additionalUser)) {
+			return
+		}
+		if initial.Type == rpc.PrincipalAnonymous {
+			if private, err := config.GetAs[bool](config.PrivateSiteKey, false); err != nil || (private && !hasTempAccess(c)) {
+				return
+			}
 		}
 		message := string(data)
 
@@ -251,7 +278,11 @@ func GetClients(c *gin.Context) {
 		}
 		uuID := strings.TrimSpace(strings.TrimPrefix(message, "get "))
 		resp := buildWSClientsPayload(c.Request.Context(), dbcore.GetDBInstance(), isLogin, group, uuID)
-		if err := conn.WriteJSON(gin.H{"status": "success", "data": resp}); err != nil {
+		filtered, projectionErr := visibility.Records(config.EffectiveVisibility(isLogin), resp)
+		if projectionErr != nil {
+			return
+		}
+		if err := conn.WriteJSON(gin.H{"status": "success", "data": filtered}); err != nil {
 			return
 		}
 	}

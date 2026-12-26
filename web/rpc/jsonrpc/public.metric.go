@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/nuomiiiii/lite/database/metricstore"
 	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/database/tasks"
+	"github.com/nuomiiiii/lite/pkg/config"
 	"github.com/nuomiiiii/lite/pkg/metric"
 	"github.com/nuomiiiii/lite/pkg/rpc"
 )
@@ -131,6 +133,25 @@ type publicPingMetricStatsResponse struct {
 	Count           int                         `json:"count"`
 }
 
+func visibleMetric(v config.Visibility, key string) bool {
+	switch key {
+	case "memory.total", "swap.total", "disk.total":
+		// Legacy capacity metrics survive a storage upgrade.
+		return v.Hardware
+	case "temperature":
+		return v.Load
+	case metricstore.MetricPingLatency, metricstore.MetricPingLoss:
+		return true
+	case metricstore.MetricNetTotalUp, metricstore.MetricNetTotalDown, metricstore.MetricTrafficUp, metricstore.MetricTrafficDown:
+		return v.Traffic
+	case metricstore.MetricGPUMemTotal, metricstore.MetricGPUMem, metricstore.MetricGPUDeviceUsage, metricstore.MetricGPUTemp:
+		// Per-device series carry hardware identifiers in both tags and labels.
+		return v.Hardware && v.Load
+	default:
+		return v.Load
+	}
+}
+
 func publicListMetricDefinitions(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	store := metricstore.GetStore()
 	if store == nil {
@@ -141,7 +162,11 @@ func publicListMetricDefinitions(ctx context.Context, _ *rpc.JsonRpcRequest) (an
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to list metric definitions: "+err.Error(), nil)
 	}
 	out := make([]metricDefinitionResponse, 0, len(defs))
+	v := config.EffectiveVisibility(isLoginFromCtx(ctx))
 	for _, def := range defs {
+		if !visibleMetric(v, def.Name) {
+			continue
+		}
 		out = append(out, metricDefinitionResponse{
 			Name:          def.Name,
 			Description:   metricDescriptionValue(def.Description),
@@ -167,6 +192,8 @@ func publicQueryMetrics(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 		return nil, rpc.MakeError(rpc.InvalidParams, "metric_keys is required", nil)
 	}
 
+	v := config.EffectiveVisibility(isLoginFromCtx(ctx))
+	metricKeys = slices.DeleteFunc(metricKeys, func(key string) bool { return !visibleMetric(v, key) })
 	end := metricQueryTimeOrDefault(firstMetricQueryTime(params.End, params.EndTime), time.Now().UTC())
 	startFallback := end.Add(-metricQueryHours(params.Hours))
 	start := metricQueryTimeOrDefault(firstMetricQueryTime(params.Start, params.StartTime), startFallback)

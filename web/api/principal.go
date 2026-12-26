@@ -43,6 +43,26 @@ func IdentifyPrincipal(c *gin.Context) *rpc.Principal {
 	return rpc.NewAnonymousPrincipal()
 }
 
+// WebSocketPrincipalValid rechecks the credentials granted at the handshake.
+// A connection cannot switch identities when one of several credentials expires.
+func WebSocketPrincipalValid(c *gin.Context, initial *rpc.Principal) bool {
+	if initial == nil {
+		return false
+	}
+	switch initial.Type {
+	case rpc.PrincipalAnonymous:
+		return true
+	case rpc.PrincipalUser:
+		session, _ := c.Cookie("session_token")
+		return accounts.SessionStillValid(initial.UserUUID, session)
+	case rpc.PrincipalAPIKey, rpc.PrincipalAgent:
+		current := IdentifyPrincipal(c)
+		return current.Type == initial.Type && current.ClientUUID == initial.ClientUUID
+	default:
+		return false
+	}
+}
+
 // SetPrincipal 将已识别的主体写入 gin.Context,供下游(RPC 边界等)复用。
 func SetPrincipal(c *gin.Context, p *rpc.Principal) {
 	c.Set(principalContextKey, p)
