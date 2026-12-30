@@ -32,6 +32,8 @@ func TestStaticCacheHeaders(t *testing.T) {
 		{"/manifest.webmanifest", "no-store, no-cache, must-revalidate"},
 		{"/assets/entry-main-abcdef.js", "public, max-age=31536000, immutable"},
 		{"/assets/logo.png", ""},
+		{"/assets/logo/os-ubuntu.svg", ""},
+		{"/assets/flags/CN.svg", ""},
 	}
 	for _, test := range tests {
 		recorder := httptest.NewRecorder()

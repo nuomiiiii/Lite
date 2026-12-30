@@ -30,7 +30,7 @@ var legacyDefaultFaviconSHA256 = [32]byte{
 	0x29, 0x4b, 0xf3, 0x38, 0x85, 0xc7, 0x1a, 0x69,
 }
 
-//go:embed systemUI bundledThemes
+//go:embed systemUI bundledThemes sharedThemeAssets
 var PublicFS embed.FS
 
 // 常量定义
@@ -409,6 +409,21 @@ func embeddedFileContent(root, relativePath string) ([]byte, string, bool) {
 	return content, contentTypeForPath(cleanPath), true
 }
 
+// sharedThemeAssetContent returns bundled artwork for the shared paths themes
+// reference without shipping themselves. Only flags and OS logos take part;
+// every other missing file keeps returning 404.
+func sharedThemeAssetContent(relativePath string) ([]byte, string, bool) {
+	cleanPath := path.Clean(strings.TrimPrefix(filepath.ToSlash(relativePath), "/"))
+	switch {
+	case strings.HasPrefix(cleanPath, "dist/assets/flags/"):
+		return embeddedFileContent("systemUI", cleanPath)
+	case strings.HasPrefix(cleanPath, "dist/assets/logo/"):
+		return embeddedFileContent("sharedThemeAssets/logo", strings.TrimPrefix(cleanPath, "dist/assets/logo/"))
+	default:
+		return nil, "", false
+	}
+}
+
 func contentTypeForPath(filePath string) string {
 	if strings.EqualFold(filepath.Ext(filePath), ".ico") {
 		return "image/x-icon"
@@ -714,9 +729,13 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 
 	getPublicFileContent := func(themeID, relativePath string) ([]byte, string, bool) {
 		if IsLocalThemeUsable(themeID) {
-			return localThemeFileContent(themeID, relativePath)
+			if content, mimeType, exists := localThemeFileContent(themeID, relativePath); exists {
+				return content, mimeType, true
+			}
+		} else if content, mimeType, exists := embeddedFileContent("bundledThemes/Lite-theme", relativePath); exists {
+			return content, mimeType, true
 		}
-		return embeddedFileContent("bundledThemes/Lite-theme", relativePath)
+		return sharedThemeAssetContent(relativePath)
 	}
 
 	serveWebAppManifest := func(c *gin.Context) {
@@ -1076,6 +1095,11 @@ func setStaticCacheHeaders(c *gin.Context, requestPath string) {
 	switch name {
 	case "index.html", "sw.js", "service-worker.js", "registersw.js", "manifest.json", "manifest.webmanifest":
 		setNoStoreHeaders(c)
+		return
+	}
+	// Shared flag and OS logo names carry no content hash; their dashes (os-*)
+	// must not opt them into a one-year immutable cache.
+	if strings.HasPrefix(requestPath, "/assets/flags/") || strings.HasPrefix(requestPath, "/assets/logo/") {
 		return
 	}
 	if (strings.HasPrefix(requestPath, "/assets/") || strings.HasPrefix(requestPath, "/system-assets/assets/")) &&

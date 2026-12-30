@@ -1001,6 +1001,79 @@ func TestActiveThemeNavigationPrefersLiteManifest(t *testing.T) {
 	}
 }
 
+func TestMissingSharedThemeAssetsFallBackToBundledResources(t *testing.T) {
+	t.Chdir(t.TempDir())
+	gin.SetMode(gin.TestMode)
+	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.SetDb(db)
+
+	themeBase := filepath.Join(DataDir, ThemesDir, "plain")
+	if err := os.MkdirAll(filepath.Join(themeBase, DistDir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(themeBase, "Lite-theme.json"), []byte(`{"short":"plain"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(themeBase, DistDir, IndexFile), []byte("<html></html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SetMany(map[string]any{config.ThemeKey: "plain"}); err != nil {
+		t.Fatal(err)
+	}
+
+	router := gin.New()
+	Static(router.Group("/"), router.NoRoute)
+	request := func(requestPath string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, requestPath, nil))
+		return recorder
+	}
+
+	wantLogo, err := fs.ReadFile(PublicFS, "sharedThemeAssets/logo/os-ubuntu.svg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logo := request("/assets/logo/os-ubuntu.svg")
+	if logo.Code != http.StatusOK || logo.Body.String() != string(wantLogo) {
+		t.Fatalf("shared logo fallback status=%d body=%q", logo.Code, logo.Body.String())
+	}
+	if ct := logo.Header().Get("Content-Type"); !strings.HasPrefix(ct, "image/svg") {
+		t.Fatalf("shared logo content-type=%q", ct)
+	}
+	if cc := logo.Header().Get("Cache-Control"); strings.Contains(cc, "immutable") {
+		t.Fatalf("shared logo Cache-Control=%q, want no immutable", cc)
+	}
+
+	if _, err := fs.ReadFile(PublicFS, "systemUI/dist/assets/flags/CN.svg"); err == nil {
+		flag := request("/assets/flags/CN.svg")
+		if flag.Code != http.StatusOK || !strings.HasPrefix(flag.Header().Get("Content-Type"), "image/svg") {
+			t.Fatalf("shared flag fallback status=%d content-type=%q", flag.Code, flag.Header().Get("Content-Type"))
+		}
+	}
+
+	// A theme shipping its own copy keeps priority over the shared fallback.
+	own := []byte("<svg data-theme-owned></svg>")
+	if err := os.MkdirAll(filepath.Join(themeBase, DistDir, "assets", "logo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(themeBase, DistDir, "assets", "logo", "os-ubuntu.svg"), own, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	owned := request("/assets/logo/os-ubuntu.svg")
+	if owned.Code != http.StatusOK || owned.Body.String() != string(own) {
+		t.Fatalf("theme-owned logo status=%d body=%q", owned.Code, owned.Body.String())
+	}
+
+	for _, missing := range []string{"/assets/not-present.js", "/assets/logo/not-present.svg", "/assets/flags/not-present.svg"} {
+		if response := request(missing); response.Code != http.StatusNotFound {
+			t.Fatalf("GET %s status=%d, want 404", missing, response.Code)
+		}
+	}
+}
+
 func TestRetiredRegisterPOSTReturns404(t *testing.T) {
 	t.Chdir(t.TempDir())
 	gin.SetMode(gin.TestMode)
