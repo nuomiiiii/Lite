@@ -26,6 +26,11 @@ on:
         required: false
         default: ""
         type: string
+      skip_release_notes:
+        description: Preserve existing GitHub release notes instead of regenerating them.
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   actions: write
@@ -133,6 +138,7 @@ jobs:
           FRONTEND_REF: ${{ steps.metadata.outputs.frontend_ref }}
           THEME_REF: ${{ steps.metadata.outputs.theme_ref }}
           SERVER_REF: ${{ inputs.server_ref }}
+          SKIP_RELEASE_NOTES: ${{ inputs.skip_release_notes }}
         shell: bash
         run: |
           gh workflow run release.yml \
@@ -141,4 +147,5 @@ jobs:
             -f tag="$VERSION" \
             -f version_hash="$VERSION_HASH" \
             -f web_ref="$FRONTEND_REF" \
-            -f theme_ref="$THEME_REF"
+            -f theme_ref="$THEME_REF" \
+            -f skip_release_notes="$SKIP_RELEASE_NOTES"

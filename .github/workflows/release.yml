@@ -21,6 +21,11 @@ on:
         required: false
         default: main
         type: string
+      skip_release_notes:
+        description: Skip regenerating GitHub release notes to preserve existing release body.
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -307,6 +312,7 @@ jobs:
         run: gh release upload "$VERSION" SHA256SUMS lite-update.json --repo "$GITHUB_REPOSITORY" --clobber
 
   update-release-notes:
+    if: ${{ !inputs.skip_release_notes }}
     needs: [prepare, build-and-push-docker, publish-update-manifest]
     runs-on: ubuntu-latest
     permissions:

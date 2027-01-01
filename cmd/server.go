@@ -2,9 +2,11 @@ package cmd
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/nuomiiiii/lite/cmd/flags"
+	"github.com/nuomiiiii/lite/database/dbcore"
 	logger "github.com/nuomiiiii/lite/utils/log"
 	"github.com/spf13/cobra"
 )
@@ -28,11 +30,19 @@ func applyHTTPListenDefault(cmd *cobra.Command) {
 	if cmd != nil && cmd.Flags().Changed("listen") {
 		return
 	}
-	if env := strings.TrimSpace(os.Getenv("LITE_LISTEN")); env != "" {
-		flags.Listen = env
-		return
+	for _, key := range []string{"LITE_LISTEN", "KOMARI_LISTEN"} {
+		if env := strings.TrimSpace(os.Getenv(key)); env != "" {
+			flags.Listen = env
+			return
+		}
 	}
-	flags.Listen = "0.0.0.0:27777"
+	dataDir := filepath.Join(".", "data")
+	if strings.TrimSpace(flags.DatabaseFile) != "" {
+		if dir := filepath.Dir(flags.DatabaseFile); dir != "" && dir != "." {
+			dataDir = dir
+		}
+	}
+	flags.Listen = dbcore.ResolveDefaultHTTPListen(dataDir)
 }
 
 // RunServer 按显式的生命周期阶段启动服务端。

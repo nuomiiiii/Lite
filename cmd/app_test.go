@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -422,18 +424,46 @@ func TestMetricCompactCycleStateConcurrentAddAndReset(t *testing.T) {
 }
 
 func TestApplyHTTPListenDefault(t *testing.T) {
-	prev := flags.Listen
-	t.Cleanup(func() { flags.Listen = prev })
+	prevListen := flags.Listen
+	prevDB := flags.DatabaseFile
+	t.Cleanup(func() {
+		flags.Listen = prevListen
+		flags.DatabaseFile = prevDB
+	})
 
+	dir := t.TempDir()
+	flags.DatabaseFile = filepath.Join(dir, "lite.db")
+
+	// Clean install with no env and no marker uses Lite default 27777.
 	t.Setenv("LITE_LISTEN", "")
-	t.Setenv("KOMARI_LISTEN", "0.0.0.0:25774")
+	t.Setenv("KOMARI_LISTEN", "")
 	flags.Listen = ""
 	applyHTTPListenDefault(nil)
 	if flags.Listen != "0.0.0.0:27777" {
-		t.Fatalf("default listen = %q, want 0.0.0.0:27777 (KOMARI_LISTEN must be ignored)", flags.Listen)
+		t.Fatalf("default listen = %q, want 0.0.0.0:27777", flags.Listen)
 	}
 
+	// Legacy marker keeps previously migrated users on their existing port.
+	if err := os.WriteFile(filepath.Join(dir, ".legacy-http-listen"), []byte("0.0.0.0:25774\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flags.Listen = ""
+	applyHTTPListenDefault(nil)
+	if flags.Listen != "0.0.0.0:25774" {
+		t.Fatalf("legacy marker listen = %q, want 0.0.0.0:25774", flags.Listen)
+	}
+
+	// KOMARI_LISTEN env overrides legacy marker for existing Docker/systemd setups.
+	t.Setenv("KOMARI_LISTEN", "0.0.0.0:18080")
+	flags.Listen = ""
+	applyHTTPListenDefault(nil)
+	if flags.Listen != "0.0.0.0:18080" {
+		t.Fatalf("KOMARI_LISTEN = %q, want 0.0.0.0:18080", flags.Listen)
+	}
+
+	// LITE_LISTEN always takes precedence over KOMARI_LISTEN and legacy marker.
 	t.Setenv("LITE_LISTEN", "127.0.0.1:28080")
+	flags.Listen = ""
 	applyHTTPListenDefault(nil)
 	if flags.Listen != "127.0.0.1:28080" {
 		t.Fatalf("LITE_LISTEN listen = %q, want 127.0.0.1:28080", flags.Listen)
