@@ -43,17 +43,21 @@ func adminGetTasks(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRp
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve tasks: "+err.Error(), nil)
 	}
-	responseTasks := []map[string]any{}
+	taskIDs := make([]string, 0, len(dbTasks))
 	for _, t := range dbTasks {
-		results, err := tasks.GetTaskResultsByTaskId(t.TaskId)
-		if err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve task results: "+err.Error(), nil)
-		}
+		taskIDs = append(taskIDs, t.TaskId)
+	}
+	resultsByTask, err := tasks.GetTaskResultsByTaskIDs(taskIDs)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve task results: "+err.Error(), nil)
+	}
+	responseTasks := make([]map[string]any, 0, len(dbTasks))
+	for _, t := range dbTasks {
 		responseTasks = append(responseTasks, map[string]any{
 			"task_id": t.TaskId,
 			"clients": t.Clients,
 			"command": t.Command,
-			"results": projectTaskResults(results),
+			"results": projectTaskResults(resultsByTask[t.TaskId]),
 		})
 	}
 	return responseTasks, nil

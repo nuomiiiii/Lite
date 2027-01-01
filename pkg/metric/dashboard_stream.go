@@ -58,6 +58,31 @@ func (s *Store) visitSQLiteDashboardPointBlock(
 	return timestamps[0], timestamps[len(timestamps)-1], nil
 }
 
+func (s *Store) visitSQLiteDashboardPointBlockTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	codec, count int,
+	checksum uint32,
+	payload []byte,
+	axisID, axisCodec, axisChecksum sql.NullInt64,
+	visit sqliteDashboardPointVisitor,
+) (int64, int64, error) {
+	if codec == sqliteV4BlockCodec {
+		return visitSQLiteV4DashboardPointBlock(codec, count, checksum, payload, visit)
+	}
+	if codec != sqliteV6SharedPointBlockCodec {
+		return 0, 0, fmt.Errorf("metric: unsupported SQLite point block codec %d", codec)
+	}
+	timestamps, err := s.dashboardPointAxisDeferred(ctx, tx, count, axisID, axisCodec, axisChecksum)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := visitSQLiteV6DashboardPointValues(count, checksum, payload, timestamps, visit); err != nil {
+		return 0, 0, err
+	}
+	return timestamps[0], timestamps[len(timestamps)-1], nil
+}
+
 func (s *Store) dashboardPointAxis(ctx context.Context, count int, axisID, axisCodec, axisChecksum sql.NullInt64, axisPayload []byte) ([]int64, error) {
 	if !axisID.Valid || axisID.Int64 <= 0 {
 		return decodeSQLiteV6PointAxis(int(axisCodec.Int64), count, uint32(axisChecksum.Int64), axisPayload)
@@ -72,9 +97,54 @@ func (s *Store) dashboardPointAxis(ctx context.Context, count int, axisID, axisC
 			return timestamps, nil
 		}
 	}
-	timestamps, err := decodeSQLiteV6PointAxis(key.codec, count, key.checksum, axisPayload)
-	if err != nil {
-		return nil, err
+	s.axisCacheMu.Lock()
+	timestamps, ok := s.axisCache.point(key)
+	s.axisCacheMu.Unlock()
+	if !ok {
+		var err error
+		timestamps, err = decodeSQLiteV6PointAxis(key.codec, count, key.checksum, axisPayload)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if cache != nil {
+		if cache.points == nil {
+			cache.points = make(map[sqliteAxisCacheKey][]int64)
+		}
+		cache.points[key] = timestamps
+	}
+	return timestamps, nil
+}
+
+func (s *Store) dashboardPointAxisDeferred(ctx context.Context, tx *sql.Tx, count int, axisID, axisCodec, axisChecksum sql.NullInt64) ([]int64, error) {
+	if !axisID.Valid || axisID.Int64 <= 0 {
+		return nil, fmt.Errorf("metric: missing SQLite V6 point axis reference")
+	}
+	key := sqliteAxisCacheKey{
+		kind: sqliteAxisKindPoint, id: axisID.Int64, codec: int(axisCodec.Int64),
+		checksum: uint32(axisChecksum.Int64), count: count,
+	}
+	cache := dashboardQueryCache(ctx)
+	if cache != nil && cache.points != nil {
+		if timestamps, ok := cache.points[key]; ok {
+			return timestamps, nil
+		}
+	}
+	s.axisCacheMu.Lock()
+	timestamps, ok := s.axisCache.point(key)
+	s.axisCacheMu.Unlock()
+	if !ok {
+		var axisPayload []byte
+		if err := tx.QueryRowContext(ctx,
+			`SELECT payload FROM `+s.tables.pointAxes+` WHERE id = ?`, axisID.Int64,
+		).Scan(&axisPayload); err != nil {
+			return nil, fmt.Errorf("metric: load SQLite point axis %d: %w", axisID.Int64, err)
+		}
+		var err error
+		timestamps, err = decodeSQLiteV6PointAxis(key.codec, count, key.checksum, axisPayload)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if cache != nil {
 		if cache.points == nil {
@@ -283,6 +353,46 @@ func (s *Store) visitSQLiteDashboardRollupBlock(
 	return axis[0].bucketNano, axis[len(axis)-1].bucketNano, nil
 }
 
+func (s *Store) visitSQLiteDashboardRollupBlockTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	codec, count int,
+	checksum uint32,
+	payload []byte,
+	axisID, axisCodec, axisChecksum sql.NullInt64,
+	visit sqliteDashboardRollupVisitor,
+) (int64, int64, error) {
+	if codec != sqliteV4SharedRollupBlockCodec {
+		var axisPayload []byte
+		if axisID.Valid && axisID.Int64 > 0 {
+			if err := tx.QueryRowContext(ctx,
+				`SELECT payload FROM `+s.tables.rollupAxes+` WHERE id = ?`, axisID.Int64,
+			).Scan(&axisPayload); err != nil {
+				return 0, 0, fmt.Errorf("metric: load SQLite rollup axis %d: %w", axisID.Int64, err)
+			}
+		}
+		records, err := s.decodeSQLiteRollupBlockCached(codec, count, checksum, payload,
+			axisID, axisCodec, axisChecksum, axisPayload, 0, 0, nil, false)
+		if err != nil {
+			return 0, 0, err
+		}
+		for _, record := range records {
+			if err := visit(record); err != nil {
+				return 0, 0, err
+			}
+		}
+		return records[0].bucketNano, records[len(records)-1].bucketNano, nil
+	}
+	axis, err := s.dashboardRollupAxisDeferred(ctx, tx, count, axisID, axisCodec, axisChecksum)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := visitSQLiteV4SharedDashboardRollupValues(count, checksum, payload, axis, visit); err != nil {
+		return 0, 0, err
+	}
+	return axis[0].bucketNano, axis[len(axis)-1].bucketNano, nil
+}
+
 func (s *Store) dashboardRollupAxis(ctx context.Context, count int, axisID, axisCodec, axisChecksum sql.NullInt64, axisPayload []byte) ([]sqliteV4RollupRecord, error) {
 	if !axisID.Valid || axisID.Int64 <= 0 {
 		return decodeSQLiteV4RollupAxis(int(axisCodec.Int64), count, uint32(axisChecksum.Int64), axisPayload)
@@ -297,9 +407,54 @@ func (s *Store) dashboardRollupAxis(ctx context.Context, count int, axisID, axis
 			return records, nil
 		}
 	}
-	records, err := decodeSQLiteV4RollupAxis(key.codec, count, key.checksum, axisPayload)
-	if err != nil {
-		return nil, err
+	s.axisCacheMu.Lock()
+	records, ok := s.axisCache.rollupView(key)
+	s.axisCacheMu.Unlock()
+	if !ok {
+		var err error
+		records, err = decodeSQLiteV4RollupAxis(key.codec, count, key.checksum, axisPayload)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if cache != nil {
+		if cache.rollups == nil {
+			cache.rollups = make(map[sqliteAxisCacheKey][]sqliteV4RollupRecord)
+		}
+		cache.rollups[key] = records
+	}
+	return records, nil
+}
+
+func (s *Store) dashboardRollupAxisDeferred(ctx context.Context, tx *sql.Tx, count int, axisID, axisCodec, axisChecksum sql.NullInt64) ([]sqliteV4RollupRecord, error) {
+	if !axisID.Valid || axisID.Int64 <= 0 {
+		return nil, fmt.Errorf("metric: missing SQLite V4 rollup axis reference")
+	}
+	key := sqliteAxisCacheKey{
+		kind: sqliteAxisKindRollup, id: axisID.Int64, codec: int(axisCodec.Int64),
+		checksum: uint32(axisChecksum.Int64), count: count,
+	}
+	cache := dashboardQueryCache(ctx)
+	if cache != nil && cache.rollups != nil {
+		if records, ok := cache.rollups[key]; ok {
+			return records, nil
+		}
+	}
+	s.axisCacheMu.Lock()
+	records, ok := s.axisCache.rollupView(key)
+	s.axisCacheMu.Unlock()
+	if !ok {
+		var axisPayload []byte
+		if err := tx.QueryRowContext(ctx,
+			`SELECT payload FROM `+s.tables.rollupAxes+` WHERE id = ?`, axisID.Int64,
+		).Scan(&axisPayload); err != nil {
+			return nil, fmt.Errorf("metric: load SQLite rollup axis %d: %w", axisID.Int64, err)
+		}
+		var err error
+		records, err = decodeSQLiteV4RollupAxis(key.codec, count, key.checksum, axisPayload)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if cache != nil {
 		if cache.rollups == nil {

@@ -128,7 +128,7 @@ func adminProbeReturnRouteNow(_ context.Context, req *rpc.JsonRpcRequest) (any, 
 		return nil, rpc.MakeError(rpc.InvalidParams, "id is required", nil)
 	}
 	var task models.ReturnRouteTask
-	if err := dbcore.GetDBInstance().First(&task, params.ID).Error; err != nil {
+	if err := dbcore.GetReadDBInstance().First(&task, params.ID).Error; err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 	}
 	if !task.Enabled {

@@ -18,6 +18,7 @@ import (
 	"github.com/nuomiiiii/lite/pkg/rpc"
 	"github.com/nuomiiiii/lite/pkg/timeutil"
 	agent_runtime "github.com/nuomiiiii/lite/web/agent"
+	"gorm.io/gorm"
 )
 
 type dashboardOfflineNode struct {
@@ -214,7 +215,7 @@ func adminGetClientTrafficDaily(ctx context.Context, req *rpc.JsonRpcRequest) (a
 		return nil, rpc.MakeError(rpc.InvalidParams, "client not found", nil)
 	}
 	client := list[0]
-	summary, err := loadDashboardTraffic(ctx, list, time.Now().UTC(), 1, dashboardClock())
+	summary, err := loadDashboardTrafficForScope(ctx, list, 0, time.Now().UTC(), 1, dashboardClock(), false)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
@@ -467,18 +468,25 @@ func buildDashboardServers(clientList []models.Client) dashboardServerSummary {
 	return summary
 }
 
-func loadDashboardTraffic(ctx context.Context, clientList []models.Client, now time.Time, rankingLimit int, loc *time.Location) (dashboardTrafficSummary, error) {
+func loadDashboardTraffic(ctx context.Context, clientList []models.Client, clientGen uint64, now time.Time, rankingLimit int, loc *time.Location) (dashboardTrafficSummary, error) {
+	return loadDashboardTrafficForScope(ctx, clientList, clientGen, now, rankingLimit, loc, true)
+}
+
+func loadDashboardTrafficForScope(ctx context.Context, clientList []models.Client, clientGen uint64, now time.Time, rankingLimit int, loc *time.Location, cacheGlobalToday bool) (dashboardTrafficSummary, error) {
 	today := dashboardDay(now, loc)
 	start := today.AddDate(0, 0, -(trafficledger.DashboardHistoryDays - 1))
-	db := dbcore.GetDBInstance()
+	db := dbcore.GetReadDBInstance()
 	var rows []models.TrafficDailyLedger
-	if err := db.WithContext(ctx).
+	query := db.WithContext(ctx).
 		Select("client", "day", "up_bytes", "down_bytes").
-		Where("day >= ? AND day < ?", start.Format(time.DateOnly), today.Format(time.DateOnly)).
-		Find(&rows).Error; err != nil {
+		Where("day >= ? AND day < ?", start.Format(time.DateOnly), today.Format(time.DateOnly))
+	if !cacheGlobalToday && len(clientList) == 1 {
+		query = query.Where("client = ?", clientList[0].UUID)
+	}
+	if err := query.Find(&rows).Error; err != nil {
 		return dashboardTrafficSummary{}, fmt.Errorf("read dashboard traffic ledger: %w", err)
 	}
-	adjustments, err := trafficledger.DailyAdjustments(ctx, db, start, today.AddDate(0, 0, 1))
+	adjustments, err := loadDashboardDailyAdjustments(ctx, db, start, today.AddDate(0, 0, 1), today, now, true)
 	if err != nil {
 		return dashboardTrafficSummary{}, fmt.Errorf("read dashboard traffic calibration: %w", err)
 	}
@@ -493,10 +501,19 @@ func loadDashboardTraffic(ctx context.Context, clientList []models.Client, now t
 	if err != nil {
 		return dashboardTrafficSummary{}, fmt.Errorf("read today's dashboard traffic: %w", err)
 	}
-	return summarizeDashboardTraffic(clientList, rows, todayUsage, todayHourly, adjustments, now, loc, rankingLimit), nil
+	summary, todayItems := summarizeDashboardTrafficWithItems(clientList, rows, todayUsage, todayHourly, adjustments, now, loc, rankingLimit)
+	if cacheGlobalToday {
+		storeDashboardTodayTraffic(today.Format(time.DateOnly), loc, clientGen, todayItems)
+	}
+	return summary, nil
 }
 
 func summarizeDashboardTraffic(clientList []models.Client, rows []models.TrafficDailyLedger, todayUsage map[string]trafficledger.Usage, todayHourly map[string][]trafficledger.HourlyUsage, adjustments map[string]trafficledger.SignedUsage, now time.Time, loc *time.Location, rankingLimit int) dashboardTrafficSummary {
+	summary, _ := summarizeDashboardTrafficWithItems(clientList, rows, todayUsage, todayHourly, adjustments, now, loc, rankingLimit)
+	return summary
+}
+
+func summarizeDashboardTrafficWithItems(clientList []models.Client, rows []models.TrafficDailyLedger, todayUsage map[string]trafficledger.Usage, todayHourly map[string][]trafficledger.HourlyUsage, adjustments map[string]trafficledger.SignedUsage, now time.Time, loc *time.Location, rankingLimit int) (dashboardTrafficSummary, []dashboardTrafficRankItem) {
 	if loc == nil {
 		loc = timeutil.BeijingLocation
 	}
@@ -585,12 +602,58 @@ func summarizeDashboardTraffic(clientList []models.Client, rows []models.Traffic
 	expectedRows := len(clientList) * (trafficledger.DashboardHistoryDays - 1)
 	summary.HistoryReady = len(seen) == expectedRows
 	fillDashboardTrafficPeriod(&summary)
-	storeDashboardTodayTraffic(todayKey, todayItems)
-	return summary
+	return summary, todayItems
 }
 
 func dashboardTopTraffic(top []dashboardTrafficRankItem, item dashboardTrafficRankItem, limit int) []dashboardTrafficRankItem {
 	return dashboardInsertRanked(top, item, limit, func(candidate, current dashboardTrafficRankItem) bool {
 		return candidate.Billable > current.Billable || (candidate.Billable == current.Billable && candidate.Name < current.Name)
 	})
+}
+
+func beijingCivilDay(day time.Time) time.Time {
+	return time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, trafficledger.BeijingLocation)
+}
+
+// loadDashboardDailyAdjustments aligns Beijing-day calibration adjustments with
+// the configured dashboard timezone. Using civil-date boundaries avoids shifting
+// east-of-Beijing zones (such as Asia/Tokyo) backward by one day, and folding
+// Beijing today into dashboard today prevents calibrations saved after Beijing
+// midnight from disappearing in west-of-Beijing timezones (such as UTC).
+func loadDashboardDailyAdjustments(
+	ctx context.Context,
+	db *gorm.DB,
+	start, end, today, now time.Time,
+	includeTodayOverflow bool,
+) (map[string]trafficledger.SignedUsage, error) {
+	queryStart := beijingCivilDay(start)
+	queryEnd := beijingCivilDay(end)
+	beijingToday := trafficledger.BeijingDay(now)
+	todayKey := today.Format(time.DateOnly)
+	beijingTodayKey := beijingToday.Format(time.DateOnly)
+	foldBeijingToday := includeTodayOverflow && beijingTodayKey > todayKey
+	if foldBeijingToday {
+		beijingNext := beijingToday.AddDate(0, 0, 1)
+		if beijingNext.After(queryEnd) {
+			queryEnd = beijingNext
+		}
+	}
+	adjustments, err := trafficledger.DailyAdjustments(ctx, db, queryStart, queryEnd)
+	if err != nil || !foldBeijingToday {
+		return adjustments, err
+	}
+	suffix := "\x00" + beijingTodayKey
+	for key, delta := range adjustments {
+		if !strings.HasSuffix(key, suffix) {
+			continue
+		}
+		clientID := strings.TrimSuffix(key, suffix)
+		targetKey := clientID + "\x00" + todayKey
+		merged := adjustments[targetKey]
+		merged.Up += delta.Up
+		merged.Down += delta.Down
+		adjustments[targetKey] = merged
+		delete(adjustments, key)
+	}
+	return adjustments, nil
 }

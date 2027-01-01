@@ -29,7 +29,13 @@ type seriesBatchGroup struct {
 // physical read. Raw-only groups from every metric and entity are loaded by a
 // single QueryBatch call; rollup-backed groups share one collected bucket state
 // across all requested aggregations of the same physical series.
+type seriesBatchGroupObserver func(group *seriesBatchGroup, raw []Point, buckets map[rollupKey]*rollupBucket) error
+
 func (s *Store) seriesBatchWithinGate(ctx context.Context, queries []AggregateQuery, now time.Time) ([][]AggregatePoint, error) {
+	return s.seriesBatchWithinGateWithObserver(ctx, queries, now, nil)
+}
+
+func (s *Store) seriesBatchWithinGateWithObserver(ctx context.Context, queries []AggregateQuery, now time.Time, observe seriesBatchGroupObserver) ([][]AggregatePoint, error) {
 	physical := append([]AggregateQuery(nil), queries...)
 	virtualLoss := make([]bool, len(physical))
 	for index := range physical {
@@ -92,6 +98,11 @@ func (s *Store) seriesBatchWithinGate(ctx context.Context, queries []AggregateQu
 			return nil, err
 		}
 		for index, group := range rawGroups {
+			if observe != nil {
+				if err := observe(group, rawPoints[index], nil); err != nil {
+					return nil, err
+				}
+			}
 			if err := s.buildSeriesBatchGroup(ctx, result, physical, virtualLoss, group, rawPoints[index], nil); err != nil {
 				return nil, err
 			}
@@ -111,6 +122,11 @@ func (s *Store) seriesBatchWithinGate(ctx context.Context, queries []AggregateQu
 			if err != nil {
 				return nil, err
 			}
+			if observe != nil {
+				if err := observe(group, nil, buckets); err != nil {
+					return nil, err
+				}
+			}
 			if err := s.buildSeriesBatchGroup(ctx, result, physical, virtualLoss, group, nil, buckets); err != nil {
 				return nil, err
 			}
@@ -122,6 +138,11 @@ func (s *Store) seriesBatchWithinGate(ctx context.Context, queries []AggregateQu
 		return nil, err
 	}
 	for _, group := range rollupGroups {
+		if observe != nil {
+			if err := observe(group, nil, collected[group]); err != nil {
+				return nil, err
+			}
+		}
 		if err := s.buildSeriesBatchGroup(ctx, result, physical, virtualLoss, group, nil, collected[group]); err != nil {
 			return nil, err
 		}
@@ -158,6 +179,83 @@ func (s *Store) buildSeriesBatchGroup(ctx context.Context, result [][]AggregateP
 		result[queryIndex] = points
 	}
 	return nil
+}
+
+// PingSeriesSummaryWithDistributionsBatch computes both the bucketed
+// SeriesSummary views and the whole-window PingDistribution per entity in a
+// single pass over the metric store, avoiding a duplicate scan and T-Digest
+// decode on public ping stats requests.
+func (s *Store) PingSeriesSummaryWithDistributionsBatch(ctx context.Context, queries []AggregateQuery, now time.Time) ([]SeriesSummary, []map[string]PingDistribution, error) {
+	if err := s.ensureOpen(); err != nil {
+		return nil, nil, err
+	}
+	if len(queries) == 0 {
+		return []SeriesSummary{}, []map[string]PingDistribution{}, nil
+	}
+	flat := make([]AggregateQuery, 0, len(queries)*8)
+	for _, base := range queries {
+		base.MetricName = sqliteMergedPingLatencyMetric
+		for _, aggregation := range []Aggregation{AggAvg, AggMin, AggMax, AggLast, AggP50, AggP99, AggStdDev} {
+			view := base
+			view.Aggregation = aggregation
+			flat = append(flat, view)
+		}
+		loss := base
+		loss.MetricName = sqliteVirtualPingLossMetric
+		loss.Aggregation = AggAvg
+		flat = append(flat, loss)
+	}
+	for _, query := range flat {
+		if err := query.Validate(); err != nil {
+			return nil, nil, err
+		}
+	}
+	ctx, release := withQueryBucketArena(ctx)
+	defer release()
+
+	select {
+	case s.heavyReadGate <- struct{}{}:
+		defer func() { <-s.heavyReadGate }()
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+
+	windowByFirstIdx := make(map[int]map[string]PingDistribution, len(queries))
+	series, err := s.seriesBatchWithinGateWithObserver(ctx, flat, now, func(group *seriesBatchGroup, raw []Point, buckets map[rollupKey]*rollupBucket) error {
+		if len(group.indices) == 0 {
+			return nil
+		}
+		var dist map[string]PingDistribution
+		var distErr error
+		if raw != nil {
+			dist = pingTaskDistributionsFromRawPoints(raw)
+		} else {
+			dist, distErr = pingTaskDistributionsFromBuckets(ctx, buckets)
+			if distErr != nil {
+				return distErr
+			}
+		}
+		for _, idx := range group.indices {
+			if idx%8 == 0 {
+				windowByFirstIdx[idx] = dist
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	summaries := make([]SeriesSummary, len(queries))
+	windows := make([]map[string]PingDistribution, len(queries))
+	for index := range summaries {
+		base := index * 8
+		summaries[index] = SeriesSummary{
+			Avg: series[base], Min: series[base+1], Max: series[base+2], Last: series[base+3],
+			P50: series[base+4], P99: series[base+5], StdDev: series[base+6], Loss: series[base+7],
+		}
+		windows[index] = windowByFirstIdx[base]
+	}
+	return summaries, windows, nil
 }
 
 // PingSeriesSummaryBatch evaluates every latency summary and the packet-loss

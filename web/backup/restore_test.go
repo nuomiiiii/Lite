@@ -118,19 +118,6 @@ func TestValidateArchiveAcceptsFullAndConfigurationPackages(t *testing.T) {
 			"metrics.db":         "history",
 			"lite-backup-markup": "full",
 		},
-		"legacy komari markup": {
-			"lite.db":              "main",
-			"komari-backup-markup": "config",
-		},
-		"komari lite": {
-			"komari.db":            "main",
-			"komari-backup-markup": "config",
-		},
-		"komari 1.4 full": {
-			"komari.db":            "main",
-			"metrics.db":           "history",
-			"komari-backup-markup": "full",
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := ValidateArchive(writeTestArchive(t, entries)); err != nil {
@@ -144,6 +131,19 @@ func TestValidateArchiveRejectsPackagesThatCouldWipeCurrentData(t *testing.T) {
 	for name, entries := range map[string]map[string]string{
 		"missing database": {"lite-backup-markup": "marker"},
 		"missing marker":   {"lite.db": "main"},
+		"legacy komari markup": {
+			"lite.db":              "main",
+			"komari-backup-markup": "config",
+		},
+		"komari database": {
+			"komari.db":          "main",
+			"lite-backup-markup": "config",
+		},
+		"komari full backup": {
+			"komari.db":            "main",
+			"metrics.db":           "history",
+			"komari-backup-markup": "full",
+		},
 		"path traversal": {
 			"lite.db":            "main",
 			"lite-backup-markup": "marker",

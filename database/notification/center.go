@@ -30,7 +30,7 @@ type AlertCenterItem struct {
 }
 
 func ListAlertCenter(now time.Time, online map[string]struct{}) ([]AlertCenterItem, error) {
-	return listAlertCenter(dbcore.GetDBInstance(), now, online)
+	return listAlertCenter(dbcore.GetReadDBInstance(), now, online)
 }
 
 func SetAlertCenterSilence(kind, target, label, mode string, now time.Time) error {

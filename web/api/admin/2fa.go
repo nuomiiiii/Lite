@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/nuomiiiii/lite/database/accounts"
+	"github.com/nuomiiiii/lite/database/auditlog"
 	"github.com/nuomiiiii/lite/web/api"
 	"github.com/nuomiiiii/lite/web/remotectl"
 )
@@ -75,7 +76,8 @@ func Enable2FA(c *gin.Context) {
 		api.RespondError(c, 400, "2FA secret or code not provided")
 		return
 	}
-	if err := accounts.Enable2Fa(userUUID, secret, code); err != nil {
+	codes, err := accounts.Enable2FaWithRecoveryCodes(userUUID, secret, code)
+	if err != nil {
 		if errors.Is(err, accounts.ErrTwoFactorAlreadyEnabled) {
 			api.RespondError(c, 409, "2FA is already enabled; disable it first")
 			return
@@ -89,7 +91,56 @@ func Enable2FA(c *gin.Context) {
 		return
 	}
 	_ = accounts.DeleteOtherSessions(userUUID, session)
-	api.RespondSuccess(c, "2FA enabled successfully")
+	auditlog.Event(c.ClientIP(), userUUID, "info", "audit.2fa_enabled", nil)
+	c.Header("Cache-Control", "no-store, private")
+	api.RespondSuccess(c, gin.H{
+		"message":        "2FA enabled successfully",
+		"recovery_codes": codes,
+		"remaining":      len(codes),
+	})
+}
+
+func Get2FARecoveryCodes(c *gin.Context) {
+	uuid, _ := c.Get("uuid")
+	userUUID, _ := uuid.(string)
+	if userUUID == "" {
+		api.RespondError(c, 401, "2FA requires an administrator session")
+		return
+	}
+	remaining, enabled, err := accounts.CountTwoFactorRecoveryCodes(userUUID)
+	if err != nil {
+		api.RespondError(c, 500, "Failed to read recovery codes status")
+		return
+	}
+	c.Header("Cache-Control", "no-store, private")
+	api.RespondSuccess(c, gin.H{
+		"enabled":   enabled,
+		"remaining": remaining,
+	})
+}
+
+func Regenerate2FARecoveryCodes(c *gin.Context) {
+	uuid, _ := c.Get("uuid")
+	userUUID, _ := uuid.(string)
+	if userUUID == "" {
+		api.RespondError(c, 401, "2FA requires an administrator session")
+		return
+	}
+	codes, err := accounts.RegenerateTwoFactorRecoveryCodes(userUUID)
+	if err != nil {
+		if errors.Is(err, accounts.ErrTwoFactorNotEnabled) {
+			api.RespondError(c, 400, "2FA is not enabled")
+			return
+		}
+		api.RespondError(c, 500, "Failed to regenerate recovery codes")
+		return
+	}
+	auditlog.Event(c.ClientIP(), userUUID, "warn", "audit.2fa_recovery_regenerated", nil)
+	c.Header("Cache-Control", "no-store, private")
+	api.RespondSuccess(c, gin.H{
+		"recovery_codes": codes,
+		"remaining":      len(codes),
+	})
 }
 
 func Disable2FA(c *gin.Context) {
@@ -104,6 +155,7 @@ func Disable2FA(c *gin.Context) {
 	_ = takePendingTwoFactor(session)
 	_ = accounts.DeleteOtherSessions(userUUID, session)
 	remotectl.RevokeUser(userUUID)
+	auditlog.Event(c.ClientIP(), userUUID, "warn", "audit.2fa_disabled", nil)
 	api.RespondSuccess(c, "")
 }
 

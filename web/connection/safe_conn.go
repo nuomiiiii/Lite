@@ -1,12 +1,16 @@
 package connection
 
 import (
+	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+var ErrMessageTooLarge = errors.New("websocket message exceeds read limit")
 
 var connIDSeq atomic.Int64
 
@@ -63,6 +67,33 @@ func (sc *SafeConn) Close() error {
 }
 func (sc *SafeConn) ReadMessage() (int, []byte, error) {
 	return sc.conn.ReadMessage()
+}
+
+// ReadMessageLimited reads a single WebSocket message while bounding the
+// post-decompression payload size (closing with CloseMessageTooBig on overflow),
+// preventing permessage-deflate decompression bombs that bypass SetReadLimit.
+func (sc *SafeConn) ReadMessageLimited(maxBytes int64) (int, []byte, error) {
+	msgType, reader, err := sc.conn.NextReader()
+	if err != nil {
+		return 0, nil, err
+	}
+	if maxBytes <= 0 {
+		payload, readErr := io.ReadAll(reader)
+		return msgType, payload, readErr
+	}
+	payload, readErr := io.ReadAll(io.LimitReader(reader, maxBytes+1))
+	if readErr != nil {
+		return 0, nil, readErr
+	}
+	if int64(len(payload)) > maxBytes {
+		_ = sc.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseMessageTooBig, "message too large"),
+			time.Now().Add(time.Second),
+		)
+		return 0, nil, ErrMessageTooLarge
+	}
+	return msgType, payload, nil
 }
 func (sc *SafeConn) ReadJSON(v interface{}) error {
 	return sc.conn.ReadJSON(v)

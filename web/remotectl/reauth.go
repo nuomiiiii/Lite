@@ -53,7 +53,7 @@ func Reauthorize(userUUID, password, otp, clientIP string) error {
 			recordFailure(userUUID, clientIP)
 			return ErrOTPRequired
 		}
-		valid, verifyErr := accounts.Verify2Fa(userUUID, otp)
+		valid, verifyErr := accounts.Verify2FaWithIP(userUUID, otp, clientIP)
 		if verifyErr != nil || !valid {
 			recordFailure(userUUID, clientIP)
 			return ErrOTPInvalid

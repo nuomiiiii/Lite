@@ -34,26 +34,57 @@ runs:
 
     - name: Clone and build system UI and public theme
       shell: bash
+      env:
+        REPO_OWNER: ${{ github.repository_owner }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        INPUT_REF: ${{ inputs.ref }}
+        INPUT_THEME_REPOSITORY: ${{ inputs.theme-repository }}
+        INPUT_THEME_REF: ${{ inputs.theme-ref }}
+        INPUT_EXPECTED_VERSION: ${{ inputs.expected-version }}
       run: |
         set -euxo pipefail
-        owner="${{ github.repository_owner }}"
+
+        validate_ref() {
+          local label="$1"
+          local value="$2"
+          if [[ -n "$value" ]]; then
+            if [[ "$value" == -* || "$value" == *".."* || ! "$value" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "Invalid ${label}: ${value}" >&2
+              exit 1
+            fi
+          fi
+        }
+        validate_repo() {
+          local label="$1"
+          local value="$2"
+          if [[ -n "$value" ]]; then
+            if [[ ! "$value" =~ ^https://[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+$ ]]; then
+              echo "Invalid ${label}: ${value}" >&2
+              exit 1
+            fi
+          fi
+        }
+
+        validate_ref "ref" "$INPUT_REF"
+        validate_ref "theme-ref" "$INPUT_THEME_REF"
+        validate_repo "repository" "$INPUT_REPOSITORY"
+        validate_repo "theme-repository" "$INPUT_THEME_REPOSITORY"
 
         rm -rf Lite-web
-        repo="${{ inputs.repository }}"
+        repo="$INPUT_REPOSITORY"
         if [ -z "$repo" ]; then
-          repo="https://github.com/${owner}/Lite-web"
+          repo="https://github.com/${REPO_OWNER}/Lite-web"
         fi
-        if [ -n "${{ inputs.ref }}" ]; then
-          git clone --depth=1 --branch "${{ inputs.ref }}" "$repo" Lite-web
+        if [ -n "$INPUT_REF" ]; then
+          git clone --depth=1 --branch "$INPUT_REF" -- "$repo" Lite-web
         else
-          git clone --depth=1 "$repo" Lite-web
+          git clone --depth=1 -- "$repo" Lite-web
         fi
         cd Lite-web
-        expected="${{ inputs.expected-version }}"
-        if [ -n "$expected" ]; then
+        if [ -n "$INPUT_EXPECTED_VERSION" ]; then
           web_version="$(node -p "require('./package.json').version")"
-          if [ "$web_version" != "$expected" ]; then
-            echo "Lite-web package.json version is ${web_version}, expected ${expected}." >&2
+          if [ "$web_version" != "$INPUT_EXPECTED_VERSION" ]; then
+            echo "Lite-web package.json version is ${web_version}, expected ${INPUT_EXPECTED_VERSION}." >&2
             git log -1 --oneline
             exit 1
           fi
@@ -68,15 +99,12 @@ runs:
 
         theme_dir="$RUNNER_TEMP/Lite-theme"
         rm -rf "$theme_dir"
-        theme_repo="${{ inputs.theme-repository }}"
+        theme_repo="$INPUT_THEME_REPOSITORY"
         if [ -z "$theme_repo" ]; then
-          theme_repo="https://github.com/${owner}/Lite-theme"
+          theme_repo="https://github.com/${REPO_OWNER}/Lite-theme"
         fi
-        theme_ref="${{ inputs.theme-ref }}"
-        if [ -z "$theme_ref" ]; then
-          theme_ref="main"
-        fi
-        git clone --depth=1 --branch "$theme_ref" "$theme_repo" "$theme_dir"
+        theme_ref="${INPUT_THEME_REF:-main}"
+        git clone --depth=1 --branch "$theme_ref" -- "$theme_repo" "$theme_dir"
         (
           cd "$theme_dir"
           npm ci
@@ -100,13 +128,17 @@ runs:
         test ! -e web/public/bundledThemes/nezha
         grep -F '/favicon.png' web/public/bundledThemes/Lite-theme/dist/index.html
         grep -F '/assets/index.' web/public/bundledThemes/Lite-theme/dist/index.html
+        node scripts/compress-frontend-assets.mjs web/public/systemUI/dist web/public/bundledThemes/Lite-theme/dist
 
     - name: Pack frontend artifact
       if: ${{ inputs.artifact-name != '' }}
       shell: bash
+      env:
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
       run: |
         set -euxo pipefail
-        tar -czf "$RUNNER_TEMP/${{ inputs.artifact-name }}.tar.gz" -C web/public \
+        [[ "$ARTIFACT_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Invalid artifact-name: $ARTIFACT_NAME" >&2; exit 1; }
+        tar -czf "$RUNNER_TEMP/${ARTIFACT_NAME}.tar.gz" -C web/public \
           systemUI bundledThemes/Lite-theme
 
     - name: Upload frontend artifact

@@ -175,13 +175,24 @@ func adminGetMetricMigrationStatus(_ context.Context, _ *rpc.JsonRpcRequest) (an
 //
 // 目标固定为“当前运行中的 metric store”（即 editSettings 切换并热重载后的库）。
 func adminStartMetricMigration(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	if err := denyAPIKey(ctx); err != nil {
+		return nil, err
+	}
 	var params struct {
 		SourceDriver string `json:"source_driver"`
 		SourceDSN    string `json:"source_dsn"`
 	}
 	req.BindParams(&params)
 
-	if err := metricstore.StartStoreMigration(strings.TrimSpace(params.SourceDriver), strings.TrimSpace(params.SourceDSN)); err != nil {
+	sourceDriver := strings.TrimSpace(params.SourceDriver)
+	sourceDSN := strings.TrimSpace(params.SourceDSN)
+	if sourceDSN != "" {
+		if err := metricstore.ValidateSourceMetricDBDSN(sourceDriver, sourceDSN); err != nil {
+			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		}
+	}
+
+	if err := metricstore.StartStoreMigration(sourceDriver, sourceDSN); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidRequest, err.Error(), nil)
 	}
 
@@ -197,6 +208,9 @@ func adminStartMetricMigration(ctx context.Context, req *rpc.JsonRpcRequest) (an
 // adminCancelMetricMigration 取消正在运行的 store-to-store 迁移。
 // 因写入是幂等 upsert，取消后可安全重新发起，不会产生重复数据。
 func adminCancelMetricMigration(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	if err := denyAPIKey(ctx); err != nil {
+		return nil, err
+	}
 	if err := metricstore.CancelStoreMigration(); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidRequest, err.Error(), nil)
 	}

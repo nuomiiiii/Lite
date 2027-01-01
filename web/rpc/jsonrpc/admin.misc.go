@@ -4,14 +4,10 @@ import (
 	"context"
 	"errors"
 	"math"
-	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/nuomiiiii/lite/cmd/flags"
 	"github.com/nuomiiiii/lite/database/accounts"
 	"github.com/nuomiiiii/lite/database/auditlog"
 	"github.com/nuomiiiii/lite/database/clients"
@@ -19,7 +15,6 @@ import (
 	"github.com/nuomiiiii/lite/database/records"
 	"github.com/nuomiiiii/lite/database/tasks"
 	"github.com/nuomiiiii/lite/pkg/config"
-	"github.com/nuomiiiii/lite/pkg/metric"
 	"github.com/nuomiiiii/lite/pkg/rpc"
 	"github.com/nuomiiiii/lite/pkg/themehttp"
 	v2 "github.com/nuomiiiii/lite/protocol/v2"
@@ -79,6 +74,9 @@ func init() {
 }
 
 func adminGetSessions(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	if err := denyAPIKey(ctx); err != nil {
+		return nil, err
+	}
 	ss, err := accounts.GetAllSessions()
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve sessions: "+err.Error(), nil)
@@ -178,6 +176,11 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	if err := req.BindParams(&cfg); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
 	}
+	for key := range cfg {
+		if _, ok := allowedAdminEditableSettingKeys[key]; !ok {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Setting key is not editable: "+key, nil)
+		}
+	}
 	if settingsRequireHumanSession(cfg) {
 		if err := denyAPIKey(ctx); err != nil {
 			return nil, err
@@ -240,6 +243,19 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		}
 		cfg[config.SessionTTLSecondsKey] = ttl
 	}
+	if rawIdle, ok := cfg[config.RemoteIdleTimeoutMinutesKey]; ok {
+		minutes, ok := normalizeRemoteIdleTimeoutMinutes(rawIdle)
+		if !ok {
+			return nil, rpc.MakeError(
+				rpc.InvalidParams,
+				"Remote idle timeout must be an integer between "+
+					strconv.Itoa(config.RemoteIdleTimeoutMinMinutes)+" and "+
+					strconv.Itoa(config.RemoteIdleTimeoutMaxMinutes)+" minutes",
+				nil,
+			)
+		}
+		cfg[config.RemoteIdleTimeoutMinutesKey] = minutes
+	}
 	if rawProxy, ok := cfg[config.GitHubProxyKey]; ok {
 		normalized, err := normalizeGitHubProxySetting(rawProxy)
 		if err != nil {
@@ -255,20 +271,27 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	delete(cfg, metricstore.MetricDownsamplingEnabledKey)
 	delete(cfg, config.AutoDiscoveryKeyKey)
 
+	if closed, err := closingLastSignInMethod(ctx, cfg); err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to read sign-in settings: "+err.Error(), nil)
+	} else if closed {
+		return nil, rpc.MakeError(rpc.InvalidParams, "At least one sign-in method must stay enabled", nil)
+	}
+
 	previousRemote, _ := config.GetAs[bool](config.AllowRemoteManagementKey, false)
 	previousMCP, _ := config.GetAs[bool](config.AllowMCPKey, false)
 
 	touchedMetric := metricKeysTouched(cfg)
 	if touchedMetric {
+		if err := normalizeMetricSettingsInput(cfg); err != nil {
+			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		}
+
 		// 数据库类型不再由前端显式选择，而是根据 DSN 自动推断后写回配置，
 		// 使后续连接测试、热重载和初始化都使用一致的 driver。
 		if v, ok := cfg[metricstore.MetricDBDSNKey]; ok {
-			if dsn, ok := v.(string); ok {
-				dsn = strings.TrimSpace(dsn)
-				cfg[metricstore.MetricDBDSNKey] = dsn
-				if driver, inferred := metricstore.InferDriverFromDSN(dsn); inferred {
-					cfg[metricstore.MetricDBDriverKey] = string(driver)
-				}
+			dsn := v.(string)
+			if driver, inferred := metricstore.InferDriverFromDSN(dsn); inferred {
+				cfg[metricstore.MetricDBDriverKey] = string(driver)
 			}
 		}
 
@@ -276,7 +299,7 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to resolve metric store config: "+err.Error(), nil)
 		}
-		if err := validateMetricDBDSN(merged.Driver, merged.DSN); err != nil {
+		if err := metricstore.ValidateMetricDBDSN(merged.Driver, merged.DSN); err != nil {
 			return nil, rpc.MakeError(rpc.InvalidParams, "Invalid metric_db_dsn: "+err.Error(), nil)
 		}
 		testCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -286,12 +309,6 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 				"Metrics database connection test failed: "+err.Error(), nil)
 		}
 		cancel()
-	}
-
-	if closed, err := closingLastSignInMethod(ctx, cfg); err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to read sign-in settings: "+err.Error(), nil)
-	} else if closed {
-		return nil, rpc.MakeError(rpc.InvalidParams, "At least one sign-in method must stay enabled", nil)
 	}
 
 	previousSettings, settingsErr := config.GetAll()
@@ -325,6 +342,7 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 				v2.MethodAgentExec,
 				v2.MethodAgentMCPExec,
 				v2.MethodAgentMCPFile,
+				v2.MethodAgentMCPTransfer,
 				v2.MethodAgentMCPCancel,
 				v2.MethodAgentMCPRenew,
 				v2.MethodAgentMCPRevoke,
@@ -415,6 +433,91 @@ func normalizeSessionTTLSeconds(raw any) (int, bool) {
 	return seconds, true
 }
 
+func normalizeRemoteIdleTimeoutMinutes(raw any) (int, bool) {
+	value, ok := raw.(float64)
+	if !ok || math.IsNaN(value) || math.IsInf(value, 0) || math.Trunc(value) != value {
+		return 0, false
+	}
+	minutes := int(value)
+	if minutes < config.RemoteIdleTimeoutMinMinutes || minutes > config.RemoteIdleTimeoutMaxMinutes {
+		return 0, false
+	}
+	return minutes, true
+}
+
+// normalizeMetricSettingsInput validates metric store setting types,
+// translates legacy metric_db_type into metric_db_driver when driver is not
+// explicitly set, and removes metric_db_type so it is never persisted raw.
+func normalizeMetricSettingsInput(cfg map[string]interface{}) error {
+	for _, key := range []string{
+		"metric_db_type",
+		metricstore.MetricDBDriverKey,
+		metricstore.MetricDBDSNKey,
+		metricstore.MetricTablePrefixKey,
+	} {
+		raw, ok := cfg[key]
+		if !ok {
+			continue
+		}
+		str, ok := raw.(string)
+		if !ok {
+			return errors.New(key + " must be a string")
+		}
+		cfg[key] = strings.TrimSpace(str)
+	}
+	for _, key := range []string{
+		metricstore.MetricMaxOpenConnsKey,
+		metricstore.MetricMaxIdleConnsKey,
+	} {
+		raw, ok := cfg[key]
+		if !ok {
+			continue
+		}
+		val, ok := normalizeNonNegativeInt(raw)
+		if !ok {
+			return errors.New(key + " must be a non-negative integer")
+		}
+		cfg[key] = val
+	}
+	if rawType, hasType := cfg["metric_db_type"]; hasType {
+		dbType := rawType.(string)
+		existingDriver, hasDriver := cfg[metricstore.MetricDBDriverKey]
+		if (!hasDriver || existingDriver.(string) == "") && dbType != "" {
+			cfg[metricstore.MetricDBDriverKey] = dbType
+		}
+		delete(cfg, "metric_db_type")
+	}
+	return nil
+}
+
+func normalizeNonNegativeInt(raw any) (int, bool) {
+	switch val := raw.(type) {
+	case float64:
+		if math.IsNaN(val) || math.IsInf(val, 0) || math.Trunc(val) != val || val < 0 {
+			return 0, false
+		}
+		return int(val), true
+	case int:
+		if val < 0 {
+			return 0, false
+		}
+		return val, true
+	case int64:
+		if val < 0 {
+			return 0, false
+		}
+		return int(val), true
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil || n < 0 {
+			return 0, false
+		}
+		return n, true
+	default:
+		return 0, false
+	}
+}
+
 // mergedMetricConfig 读取当前持久化的 metric store 配置，并把本次请求中涉及的
 // metrics 相关键覆盖上去，得到「即将生效」的目标配置，用于落库前的连接测试。
 func mergedMetricConfig(cfg map[string]interface{}) (*metricstore.MetricStoreConfig, error) {
@@ -423,11 +526,6 @@ func mergedMetricConfig(cfg map[string]interface{}) (*metricstore.MetricStoreCon
 		return nil, err
 	}
 
-	if v, ok := cfg["metric_db_type"]; ok {
-		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-			merged.Driver = strings.TrimSpace(s)
-		}
-	}
 	if v, ok := cfg[metricstore.MetricDBDriverKey]; ok {
 		if s, ok := v.(string); ok {
 			merged.Driver = s
@@ -560,189 +658,85 @@ func adminClearAllRecords(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc
 	return nil, nil
 }
 
-func evalSymlinksClosest(p string) (string, error) {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
-	}
-	cur := abs
-	var tail []string
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				resolved = filepath.Join(resolved, tail[i])
-			}
-			return filepath.Clean(resolved), nil
-		}
-		if !os.IsNotExist(err) {
-			return "", err
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return filepath.Clean(abs), nil
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
-}
-
-func extractSQLiteFilePath(raw string) string {
-	p := strings.TrimSpace(raw)
-	if strings.HasPrefix(strings.ToLower(p), "file:") {
-		p = p[5:]
-	}
-	if idx := strings.IndexByte(p, '#'); idx >= 0 {
-		p = p[:idx]
-	}
-	if idx := strings.IndexByte(p, '?'); idx >= 0 {
-		q := strings.ToLower(p[idx+1:])
-		if strings.Contains(q, "mode=memory") {
-			return ""
-		}
-		p = p[:idx]
-	}
-	p = strings.TrimSpace(p)
-	if p == "" || p == ":memory:" {
-		return ""
-	}
-	return p
-}
-
-func forbiddenSQLiteTargets(workingDir, realDataDir string) []string {
-	candidates := []string{
-		filepath.Join(realDataDir, "lite.db"),
-		filepath.Join(realDataDir, "lite-instance.key"),
-	}
-	if mainPath := extractSQLiteFilePath(flags.DatabaseFile); mainPath != "" {
-		if !filepath.IsAbs(mainPath) {
-			mainPath = filepath.Join(workingDir, mainPath)
-		}
-		if resolvedMain, err := evalSymlinksClosest(mainPath); err == nil {
-			candidates = append(candidates, resolvedMain)
-		}
-	}
-	out := make([]string, 0, len(candidates)*5)
-	for _, base := range candidates {
-		base = filepath.Clean(base)
-		out = append(out, base)
-		if !strings.EqualFold(filepath.Base(base), "lite-instance.key") {
-			out = append(out, base+"-wal", base+"-shm", base+"-journal", base+".restore")
-		}
-	}
-	return out
-}
-
-func validateMetricDBDSN(driver, dsn string) error {
-	dsn = strings.TrimSpace(dsn)
-	if dsn == "" {
-		return nil
-	}
-	decoded := dsn
-	for i := 0; i < 5; i++ {
-		if strings.Contains(strings.ToLower(decoded), "allowallfiles") {
-			return errors.New("allowAllFiles is not permitted in metric_db_dsn")
-		}
-		next, err := url.QueryUnescape(decoded)
-		if err != nil || next == decoded {
-			break
-		}
-		decoded = next
-	}
-	if strings.Contains(strings.ToLower(decoded), "allowallfiles") {
-		return errors.New("allowAllFiles is not permitted in metric_db_dsn")
-	}
-	resolved := metricstore.ResolveDriverFromConfig(driver, dsn)
-	if resolved != metric.DriverSQLite {
-		return nil
-	}
-	for i := 0; i < len(dsn); i++ {
-		if dsn[i] < 0x20 || dsn[i] == 0x7f {
-			return errors.New("invalid SQLite path")
-		}
-	}
-	if strings.Contains(dsn, "%") {
-		return errors.New("percent-encoding is not permitted in SQLite metric_db_dsn")
-	}
-	dbPath := dsn
-	if strings.HasPrefix(strings.ToLower(dbPath), "file:") {
-		dbPath = dbPath[5:]
-		if strings.HasPrefix(dbPath, "//") {
-			return errors.New("URI authority is not permitted in SQLite metric_db_dsn")
-		}
-	}
-	if idx := strings.IndexByte(dbPath, '#'); idx >= 0 {
-		dbPath = dbPath[:idx]
-	}
-	if idx := strings.IndexByte(dbPath, '?'); idx >= 0 {
-		dbPath = dbPath[:idx]
-	}
-	dbPath = strings.TrimSpace(dbPath)
-	if dbPath == "" || dbPath == ":memory:" {
-		return errors.New("SQLite metric_db_dsn must point to a file inside ./data/")
-	}
-	if strings.Contains(dbPath, "..") {
-		return errors.New("SQLite path cannot contain '..'")
-	}
-	for _, seg := range strings.Split(strings.ReplaceAll(dbPath, "\\", "/"), "/") {
-		if seg == ".." {
-			return errors.New("SQLite path cannot contain '..'")
-		}
-	}
-	workingDir, err := os.Getwd()
-	if err != nil {
-		return errors.New("failed to determine working directory")
-	}
-	dataDir, err := evalSymlinksClosest(filepath.Join(workingDir, "data"))
-	if err != nil {
-		return errors.New("failed to resolve data directory")
-	}
-	target := dbPath
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(workingDir, target)
-	}
-	absTarget, err := evalSymlinksClosest(target)
-	if err != nil {
-		return errors.New("invalid SQLite path")
-	}
-	rel, err := filepath.Rel(dataDir, absTarget)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return errors.New("SQLite metric_db_dsn must reside inside ./data/")
-	}
-	baseLower := strings.ToLower(filepath.Base(absTarget))
-	if baseLower == "lite-instance.key" {
-		return errors.New("SQLite metric_db_dsn cannot target reserved system files")
-	}
-	for _, forbidden := range forbiddenSQLiteTargets(workingDir, dataDir) {
-		if strings.EqualFold(absTarget, forbidden) {
-			return errors.New("SQLite metric_db_dsn cannot target the main database or reserved files")
-		}
-	}
-	return nil
-}
-
-var humanSessionSettingKeys = []string{
-	config.CustomHeadKey,
-	config.CustomBodyKey,
-	config.ThemeKey,
-	config.DisablePasswordLoginKey,
-	config.OAuthEnabledKey,
-	config.OAuthProviderKey,
-	config.ApiKeyKey,
-	config.CorsOriginCheckEnabledKey,
-	config.CorsAllowedOriginsKey,
-	config.WsOriginCheckEnabledKey,
-	config.WsAllowedOriginsKey,
-	config.AllowRemoteManagementKey,
-	config.AllowMCPKey,
-	"metric_db_type",
-	metricstore.MetricDBDriverKey,
-	metricstore.MetricDBDSNKey,
+// allowedAdminEditableSettingKeys maps every admin-editable setting key to
+// whether modifying it requires a human session (rejecting Site API Keys).
+var allowedAdminEditableSettingKeys = map[string]bool{
+	config.SitenameKey:                          false,
+	config.DescriptionKey:                       false,
+	config.AdminDefaultPageSizeKey:              false,
+	config.ReduceMotionKey:                      false,
+	config.AutoOrderNewClientsKey:               false,
+	config.CorsOriginCheckEnabledKey:            true,
+	config.CorsAllowedOriginsKey:                true,
+	config.WsOriginCheckEnabledKey:              true,
+	config.WsAllowedOriginsKey:                  true,
+	config.ThemeKey:                             true,
+	config.PrivateSiteKey:                       true,
+	config.ApiKeyKey:                            true,
+	config.AutoDiscoveryKeyKey:                  false,
+	config.ScriptDomainKey:                      true,
+	config.SendIpAddrToGuestKey:                 false,
+	config.VisitorAuditEnabledKey:               false,
+	config.LowResourceModeKey:                   false,
+	config.SiteFactoryDefaultsKey:               false,
+	config.EulaAcceptedKey:                      false,
+	config.BaseScriptsURLKey:                    true,
+	config.AllowRemoteManagementKey:             true,
+	config.RemoteIdleTimeoutMinutesKey:          true,
+	config.AllowMCPKey:                          true,
+	config.MCPDefaultDurationMinKey:             true,
+	config.MCPMaxDurationMinKey:                 true,
+	config.MCPMaxConcurrencyKey:                 true,
+	config.SessionTTLSecondsKey:                 true,
+	config.GeoIpEnabledKey:                      false,
+	config.GeoIpProviderKey:                     false,
+	config.OAuthEnabledKey:                      true,
+	config.OAuthProviderKey:                     true,
+	config.DisablePasswordLoginKey:              true,
+	config.CloudflareTunnelTokenKey:             true,
+	config.HTTPSEnabledKey:                      true,
+	config.HTTPSListenKey:                       true,
+	config.HTTPSRedirectHTTPKey:                 true,
+	config.HTTPSCertificatePathKey:              true,
+	config.HTTPSPrivateKeyPathKey:               true,
+	config.CustomHeadKey:                        true,
+	config.CustomBodyKey:                        true,
+	config.NotificationEnabledKey:               false,
+	config.NotificationMethodKey:                false,
+	config.NotificationRoutesKey:                false,
+	config.NotificationDigestEnabledKey:         false,
+	config.NotificationDigestSecondsKey:         false,
+	config.NotificationTemplateKey:              false,
+	config.OfflineNotificationDefaultKey:        false,
+	config.PingLossNotificationDefaultKey:       false,
+	config.LatencyAnomalyNotificationDefaultKey: false,
+	config.TrafficReportDefaultKey:              false,
+	config.ExpireNotificationEnabledKey:         false,
+	config.ExpireNotificationLeadDaysKey:        false,
+	config.LoginNotificationKey:                 false,
+	config.TrafficLimitPercentageKey:            false,
+	config.TrafficReminderStepKey:               false,
+	config.TrafficReportTimeKey:                 false,
+	config.XtermjsSettingsKey:                   false,
+	config.DashboardSettingsKey:                 false,
+	config.ThemeMarketSourcesKey:                true,
+	config.ThemeAutoUpdateEnabledKey:            true,
+	config.ThemeAutoUpdateIntervalHoursKey:      true,
+	config.GitHubProxyKey:                       true,
+	"tempory_share_token":                       true,
+	"tempory_share_token_expire_at":             true,
+	"metric_db_type":                            true,
+	metricstore.MetricDBDriverKey:               true,
+	metricstore.MetricDBDSNKey:                  true,
+	metricstore.MetricTablePrefixKey:            true,
+	metricstore.MetricMaxOpenConnsKey:           true,
+	metricstore.MetricMaxIdleConnsKey:           true,
+	metricstore.MetricDownsamplingEnabledKey:    false,
 }
 
 func settingsRequireHumanSession(cfg map[string]interface{}) bool {
-	for _, key := range humanSessionSettingKeys {
-		if _, ok := cfg[key]; ok {
+	for key := range cfg {
+		if allowedAdminEditableSettingKeys[key] {
 			return true
 		}
 	}

@@ -2,6 +2,7 @@ package public
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -9,7 +10,6 @@ import (
 	"github.com/nuomiiiii/lite/database/accounts"
 	"github.com/nuomiiiii/lite/database/auditlog"
 	"github.com/nuomiiiii/lite/pkg/config"
-	"github.com/nuomiiiii/lite/utils"
 	"github.com/nuomiiiii/lite/web/api"
 	"github.com/nuomiiiii/lite/web/remotectl"
 
@@ -22,22 +22,12 @@ type LoginRequest struct {
 	TwoFa    string `json:"2fa_code"`
 }
 
-const sessionCookieMaxAge = 2592000
-
 func sessionCookieMaxAgeSeconds() int {
 	return accounts.SessionTTLSeconds()
 }
 
 func setSessionCookie(c *gin.Context, value string, maxAge int) {
-	http.SetCookie(c.Writer, &http.Cookie{
-		Name:     "session_token",
-		Value:    value,
-		Path:     "/",
-		MaxAge:   maxAge,
-		Secure:   utils.GetScheme(c) == "https",
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-	})
+	api.SetAuthCookie(c, "session_token", value, "/", maxAge)
 }
 
 func Login(c *gin.Context) {
@@ -47,8 +37,14 @@ func Login(c *gin.Context) {
 		return
 	}
 
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			api.RespondError(c, http.StatusRequestEntityTooLarge, "Request body too large")
+			return
+		}
 		api.RespondError(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
 		return
 	}
@@ -82,7 +78,7 @@ func Login(c *gin.Context) {
 			api.RespondError(c, http.StatusUnauthorized, "2FA code is required")
 			return
 		}
-		ok, verifyErr := accounts.Verify2Fa(uuid, data.TwoFa)
+		ok, verifyErr := accounts.Verify2FaWithIP(uuid, data.TwoFa, c.ClientIP())
 		if verifyErr != nil {
 			api.RespondError(c, http.StatusInternalServerError, "Failed to verify login")
 			return

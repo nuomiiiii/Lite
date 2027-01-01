@@ -19,19 +19,26 @@ type PingTaskManager struct {
 }
 
 func IsPingTaskAssigned(taskID uint, clientUUID string) bool {
+	_, assigned := PingTaskAssignedInterval(taskID, clientUUID)
+	return assigned
+}
+
+// PingTaskAssignedInterval reports whether taskID is assigned to clientUUID and
+// returns its configured interval in seconds.
+func PingTaskAssignedInterval(taskID uint, clientUUID string) (int, bool) {
 	if taskID == 0 || clientUUID == "" {
-		return false
+		return 0, false
 	}
 	manager.mu.RLock()
 	defer manager.mu.RUnlock()
-	for _, tasks := range manager.tasks {
+	for interval, tasks := range manager.tasks {
 		for _, task := range tasks {
 			if task.Id == taskID && task.AppliesToClient(clientUUID) {
-				return true
+				return interval, true
 			}
 		}
 	}
-	return false
+	return 0, false
 }
 
 var manager = &PingTaskManager{

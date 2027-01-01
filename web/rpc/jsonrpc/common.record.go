@@ -6,8 +6,6 @@ import (
 	"sort"
 	"time"
 
-	"github.com/nuomiiiii/lite/database/clients"
-	"github.com/nuomiiiii/lite/database/metricstore"
 	"github.com/nuomiiiii/lite/database/models"
 	recordsdb "github.com/nuomiiiii/lite/database/records"
 	"github.com/nuomiiiii/lite/database/tasks"
@@ -63,16 +61,24 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 
 	// Hidden filtering for non-admin
 	isAdmin := isLoginFromCtx(ctx)
+	const (
+		maxAnonymousRecordWindow = 31 * 24 * time.Hour
+		maxAnonymousRecordPoints = 4000
+	)
+	if !isAdmin {
+		if endTime.Sub(startTime) > maxAnonymousRecordWindow {
+			startTime = endTime.Add(-maxAnonymousRecordWindow)
+		}
+		if params.MaxCount < 0 || params.MaxCount > maxAnonymousRecordPoints {
+			params.MaxCount = maxAnonymousRecordPoints
+		}
+	}
 	hidden := map[string]bool{}
 	if !isAdmin {
-		cinfo, err := clients.GetAllClientBasicInfo()
+		var err error
+		hidden, err = loadHiddenClientSet()
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", err.Error())
-		}
-		for _, c := range cinfo {
-			if c.Hidden {
-				hidden[c.UUID] = true
-			}
 		}
 		if params.UUID != "" && hidden[params.UUID] {
 			return nil, rpc.MakeError(rpc.InvalidParams, "UUID not found", params.UUID)
@@ -225,10 +231,11 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 
 		// stats per client
 		clientStats := make(map[string]struct {
-			total int
-			loss  int
-			min   float64
-			max   float64
+			total    int
+			loss     int
+			hasValid bool
+			min      float64
+			max      float64
 		})
 
 		for _, r := range recs {
@@ -243,8 +250,9 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 			if r.Value < 0 {
 				st.loss++
 			} else {
-				if st.min == 0 || r.Value < st.min {
+				if !st.hasValid || r.Value < st.min {
 					st.min = r.Value
+					st.hasValid = true
 				}
 				if r.Value > st.max {
 					st.max = r.Value
@@ -284,104 +292,29 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 					continue
 				}
 			}
-			total := 0
-			lossCount := 0
-			minLat := 0.0
-			maxLat := 0.0
-			sum := 0.0
-			valid := 0
-			latestVal := -1.0
-			var latestTs time.Time
-			// 收集该任务的所有有效(非丢包)延迟值以计算百分位
-			latencies := make([]float64, 0, 64)
-			for _, r := range recs {
-				if r.TaskId != t.Id {
-					continue
-				}
-				if params.UUID != "" && r.Client != params.UUID {
-					continue
-				}
-				total++
-				if r.Value < 0 { // 丢包
-					lossCount++
-					continue
-				}
-				valid++
-				sum += r.Value
-				latencies = append(latencies, r.Value)
-				if minLat == 0 || r.Value < minLat {
-					minLat = r.Value
-				}
-				if r.Value > maxLat {
-					maxLat = r.Value
-				}
-				// track latest non-negative value
-				ts := r.Time
-				if latestTs.IsZero() || ts.After(latestTs) {
-					latestTs = ts
-					latestVal = r.Value
-				}
-			}
-
-			// 计算 P50 / P99
-			p50 := 0.0
-			p99 := 0.0
-			if len(latencies) > 0 {
-				sort.Float64s(latencies)
-				getPercentile := func(values []float64, percentile float64) float64 {
-					if len(values) == 0 {
-						return 0
-					}
-					if percentile <= 0 {
-						return values[0]
-					}
-					if percentile >= 1 {
-						return values[len(values)-1]
-					}
-					pos := (float64(len(values) - 1)) * percentile
-					lo := int(math.Floor(pos))
-					hi := int(math.Ceil(pos))
-					if lo == hi {
-						return values[lo]
-					}
-					frac := pos - float64(lo)
-					return values[lo] + (values[hi]-values[lo])*frac
-				}
-				p50 = metricstore.RoundLatencyMS(getPercentile(latencies, 0.50))
-				p99 = metricstore.RoundLatencyMS(getPercentile(latencies, 0.99))
-			}
-			ratio := 0.0
-			if p50 > 0 && p99 >= p50 {
-				jitterMs := p99 - p50
-				adjustedBase := math.Max(math.Min(p50, 50.0), 10.0)
-				ratio = jitterMs / adjustedBase
-			}
-			lossRate := 0.0
-			if total > 0 {
-				lossRate = float64(lossCount) / float64(total) * 100
-			}
-			avg := 0.0
-			if valid > 0 {
-				avg = metricstore.RoundLatencyMS(sum / float64(valid))
-			}
+			summary := summarizePingRecords(recs, t.Id, params.UUID, true)
 			info := map[string]any{
 				"id":            t.Id,
 				"name":          t.Name,
 				"type":          t.Type,
 				"interval":      t.Interval,
 				"default_on":    t.DefaultOn,
-				"loss":          lossRate,
-				"min":           metricstore.RoundLatencyMS(minLat),
-				"max":           metricstore.RoundLatencyMS(maxLat),
-				"avg":           avg,
-				"latest":        metricstore.RoundLatencyMS(latestVal),
-				"total":         total,
-				"p50":           p50,
-				"p99":           p99,
-				"p99_p50_ratio": ratio,
+				"loss":          summary.Loss,
+				"min":           summary.Min,
+				"max":           summary.Max,
+				"avg":           summary.Avg,
+				"latest":        summary.Latest,
+				"total":         summary.Total,
+				"p50":           summary.P50,
+				"p99":           summary.P99,
+				"p99_p50_ratio": summary.Tail,
 			}
 			if params.UUID == "" && taskId != -1 { // retain existing behavior of exposing clients only when filtering by task
-				info["clients"] = t.Clients
+				if !isAdmin {
+					info["clients"] = filterVisibleClientUUIDs(t.Clients, hidden)
+				} else {
+					info["clients"] = t.Clients
+				}
 			}
 			toList = append(toList, info)
 		}

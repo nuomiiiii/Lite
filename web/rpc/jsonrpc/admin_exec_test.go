@@ -90,11 +90,14 @@ func TestAdminExecDoesNotCopyConnectedClientMap(t *testing.T) {
 	if strings.Contains(fn, "GetConnectedClients()") {
 		t.Fatal("adminExec still copies the full connected client map")
 	}
-	if !strings.Contains(fn, "DispatchV2ExecEvent(") {
-		t.Fatal("adminExec does not enqueue exec events before notify")
+	if !strings.Contains(fn, "DispatchV2ExecEventDeferred(") {
+		t.Fatal("adminExec does not enqueue exec events with deferred expiry flush")
 	}
 	if !strings.Contains(fn, "GuardRemoteDelivery(") {
 		t.Fatal("adminExec does not hold the remote delivery gate while dispatching")
+	}
+	if !strings.Contains(fn, "out.flushExpired()") {
+		t.Fatal("adminExec does not flush deferred expired callbacks after GuardRemoteDelivery")
 	}
 	if strings.Contains(fn, "conn.WriteJSON") {
 		t.Fatal("adminExec still writes exec tasks without an event ID")

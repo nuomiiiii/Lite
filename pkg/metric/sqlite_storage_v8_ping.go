@@ -347,36 +347,8 @@ func (s *Store) ensureSQLiteV8PingColumns(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) upsertSQLiteV8RollupValueTx(
-	ctx context.Context,
-	tx *sql.Tx,
-	metricName string,
-	key rollupKey,
-	tagsJSON string,
-	resolution int64,
-	bucket *rollupBucket,
-	createdAt int64,
-) error {
-	if bucket.lossCount < 0 || bucket.lossCount > bucket.count {
-		return fmt.Errorf("metric: invalid ping loss count %d/%d", bucket.lossCount, bucket.count)
-	}
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(
-		`INSERT INTO %s (metric_name, entity_id, tags_hash, tags) VALUES (?, ?, ?, ?)
-		 ON CONFLICT(metric_name, entity_id, tags_hash) DO UPDATE SET tags = excluded.tags`, s.tables.series,
-	), metricName, key.entityID, key.tagsHash, tagsJSON); err != nil {
-		return err
-	}
-	var seriesID int64
-	if err := tx.QueryRowContext(ctx, fmt.Sprintf(
-		`SELECT id FROM %s WHERE metric_name = ? AND entity_id = ? AND tags_hash = ?`, s.tables.series,
-	), metricName, key.entityID, key.tagsHash).Scan(&seriesID); err != nil {
-		return err
-	}
-	digest := []byte(nil)
-	if bucket.digest != nil && bucket.digest.Count() > 0 {
-		digest = bucket.digest.Encode()
-	}
-	_, err := tx.ExecContext(ctx, fmt.Sprintf(
+func (s *Store) prepareSQLiteV8RollupUpsertTx(ctx context.Context, tx *sql.Tx) (*sql.Stmt, error) {
+	return tx.PrepareContext(ctx, fmt.Sprintf(
 		`INSERT INTO %s
 		 (series_id, resolution_nano, bucket_nano, count, loss_count, sum, sum_sq, min_val, max_val,
 		  first_val, first_ts, last_val, last_ts, digest, created_at)
@@ -388,7 +360,45 @@ func (s *Store) upsertSQLiteV8RollupValueTx(
 		  first_val = excluded.first_val, first_ts = excluded.first_ts,
 		  last_val = excluded.last_val, last_ts = excluded.last_ts,
 		  digest = excluded.digest, created_at = excluded.created_at`, s.tables.rollupValues,
-	), seriesID, resolution, key.bucket, bucket.count, bucket.lossCount,
+	))
+}
+
+func (s *Store) upsertSQLiteV8RollupValueCachedTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	stmt *sql.Stmt,
+	seriesIDs map[string]int64,
+	metricName string,
+	key rollupKey,
+	tagsJSON string,
+	resolution int64,
+	bucket *rollupBucket,
+	createdAt int64,
+) error {
+	if bucket.lossCount < 0 || bucket.lossCount > bucket.count {
+		return fmt.Errorf("metric: invalid ping loss count %d/%d", bucket.lossCount, bucket.count)
+	}
+	cacheKey := key.entityID + "\x00" + key.tagsHash
+	seriesID, ok := seriesIDs[cacheKey]
+	if !ok {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(
+			`INSERT INTO %s (metric_name, entity_id, tags_hash, tags) VALUES (?, ?, ?, ?)
+			 ON CONFLICT(metric_name, entity_id, tags_hash) DO UPDATE SET tags = excluded.tags WHERE tags IS NOT excluded.tags`, s.tables.series,
+		), metricName, key.entityID, key.tagsHash, tagsJSON); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, fmt.Sprintf(
+			`SELECT id FROM %s WHERE metric_name = ? AND entity_id = ? AND tags_hash = ?`, s.tables.series,
+		), metricName, key.entityID, key.tagsHash).Scan(&seriesID); err != nil {
+			return err
+		}
+		seriesIDs[cacheKey] = seriesID
+	}
+	digest := []byte(nil)
+	if bucket.digest != nil && bucket.digest.Count() > 0 {
+		digest = bucket.digest.Encode()
+	}
+	_, err := stmt.ExecContext(ctx, seriesID, resolution, key.bucket, bucket.count, bucket.lossCount,
 		bucket.sum, bucket.sumSq, bucket.min, bucket.max,
 		bucket.firstVal, bucket.firstTS, bucket.lastVal, bucket.lastTS, digest, createdAt)
 	return err

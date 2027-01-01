@@ -85,8 +85,9 @@ type User struct {
 	Passwd           string    `json:"passwd,omitempty" gorm:"type:varchar(255);not null"` // Argon2id or legacy SHA-256
 	SSOType          string    `json:"sso_type" gorm:"type:varchar(20)"`                   // e.g., "github", "google"
 	SSOID            string    `json:"sso_id" gorm:"type:varchar(100)"`                    // OAuth provider's user ID
-	TwoFactor        string    `json:"-" gorm:"type:varchar(512)"`                         // Encrypted TOTP secret
-	TwoFactorCounter int64     `json:"-" gorm:"not null;default:0"`                        // Last accepted TOTP counter
+	TwoFactor              string    `json:"-" gorm:"type:varchar(512)"`             // Encrypted TOTP secret
+	TwoFactorCounter       int64     `json:"-" gorm:"not null;default:0"`            // Last accepted TOTP counter
+	TwoFactorRecoveryCodes string    `json:"-" gorm:"type:text;not null;default:''"` // JSON array of HMAC-SHA256 recovery code hashes
 	Language         string    `json:"language,omitempty" gorm:"type:varchar(32);not null;default:''"`
 	Color            string    `json:"color,omitempty" gorm:"type:varchar(16);not null;default:''"`
 	AvatarVersion    string    `json:"avatar_version,omitempty" gorm:"type:varchar(64);not null;default:''"`
@@ -111,15 +112,15 @@ type PasskeyCredential struct {
 
 // Session manages user sessions
 type Session struct {
-	UUID            string    `json:"uuid" gorm:"type:varchar(36)"`
-	Session         string    `json:"session" gorm:"type:varchar(255);primaryKey;uniqueIndex:idx_sessions_session;not null"`
+	UUID            string    `json:"uuid" gorm:"type:varchar(36);index"`
+	Session         string    `json:"session" gorm:"type:varchar(255);primaryKey;not null"`
 	UserAgent       string    `json:"user_agent" gorm:"type:text"`
 	Ip              string    `json:"ip" gorm:"type:varchar(100)"`
 	LoginMethod     string    `json:"login_method" gorm:"type:varchar(50)"`
 	LatestOnline    time.Time `json:"latest_online" gorm:"type:timestamp"`
 	LatestUserAgent string    `json:"latest_user_agent" gorm:"type:text"`
 	LatestIp        string    `json:"latest_ip" gorm:"type:varchar(100)"`
-	Expires         time.Time `json:"expires" gorm:"not null"`
+	Expires         time.Time `json:"expires" gorm:"not null;index"`
 	CreatedAt       time.Time `json:"created_at"`
 }
 
@@ -203,12 +204,12 @@ type MCPLease struct {
 	Mode                   string     `json:"mode" gorm:"type:varchar(16);not null;default:'full'"`
 	Note                   string     `json:"note" gorm:"type:varchar(200)"`
 	MaxConcurrency         int        `json:"max_concurrency" gorm:"not null;default:4"`
-	Status                 string     `json:"status" gorm:"type:varchar(24);index;not null"`
+	Status                 string     `json:"status" gorm:"type:varchar(24);index:idx_mcp_leases_status_expires,priority:1;not null"`
 	PolicyVersion          int        `json:"policy_version" gorm:"not null;default:1"`
 	LongTerm               bool       `json:"long_term" gorm:"not null;default:false"`
 	RevocationReason       string     `json:"revocation_reason" gorm:"type:varchar(64)"`
-	CreatedAt              time.Time  `json:"created_at"`
-	ExpiresAt              time.Time  `json:"expires_at" gorm:"index"`
+	CreatedAt              time.Time  `json:"created_at" gorm:"index"`
+	ExpiresAt              time.Time  `json:"expires_at" gorm:"index;index:idx_mcp_leases_status_expires,priority:2"`
 	RevokedAt              *time.Time `json:"revoked_at"`
 }
 
@@ -226,7 +227,7 @@ type MCPToken struct {
 	Resource            string    `json:"resource" gorm:"type:varchar(512)"`
 	Used                bool      `json:"used" gorm:"default:false"`
 	ExpiresAt           time.Time `json:"expires_at" gorm:"index"`
-	CreatedAt           time.Time `json:"created_at"`
+	CreatedAt           time.Time `json:"created_at" gorm:"index"`
 }
 
 func (MCPToken) TableName() string { return "mcp_tokens" }
@@ -251,9 +252,9 @@ type MCPAuthorizationRequest struct {
 	Resource            string    `json:"resource" gorm:"type:varchar(512)"`
 	Scope               string    `json:"scope" gorm:"type:varchar(64)"`
 	OwnerUserUUID       string    `json:"owner_user_uuid" gorm:"type:varchar(36);index"`
-	Status              string    `json:"status" gorm:"type:varchar(24);index;not null"`
-	CreatedAt           time.Time `json:"created_at"`
-	ExpiresAt           time.Time `json:"expires_at"`
+	Status              string    `json:"status" gorm:"type:varchar(24);index:idx_mcp_auth_req_status_expires,priority:1;not null"`
+	CreatedAt           time.Time `json:"created_at" gorm:"index"`
+	ExpiresAt           time.Time `json:"expires_at" gorm:"index:idx_mcp_auth_req_status_expires,priority:2"`
 }
 
 func (MCPAuthorizationRequest) TableName() string { return "mcp_authorization_requests" }
@@ -273,7 +274,7 @@ type MCPOperation struct {
 	Deadline        time.Time  `json:"deadline"`
 	StartedAt       *time.Time `json:"started_at"`
 	FinishedAt      *time.Time `json:"finished_at"`
-	CreatedAt       time.Time  `json:"created_at"`
+	CreatedAt       time.Time  `json:"created_at" gorm:"index"`
 }
 
 func (MCPOperation) TableName() string { return "mcp_operations" }

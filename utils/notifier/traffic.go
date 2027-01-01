@@ -2,6 +2,7 @@ package notifier
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -11,10 +12,13 @@ import (
 	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/database/trafficledger"
 	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/pkg/trafficreset"
 	logger "github.com/nuomiiiii/lite/utils/log"
 	"github.com/nuomiiiii/lite/utils/messageSender"
 	agent_runtime "github.com/nuomiiiii/lite/web/agent"
 	cache "github.com/patrickmn/go-cache"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // trafficCache 用于记录每个客户端已触发的阈值步进，避免重复提醒
@@ -28,9 +32,136 @@ type trafficUsageSnapshot struct {
 }
 
 type trafficReminderState struct {
-	Step  int
-	Limit int64
-	Type  string
+	Cycle     string
+	Step      int
+	Limit     int64
+	Type      string
+	Persisted bool
+}
+
+func loadTrafficReminderState(db *gorm.DB, clientUUID string) (trafficReminderState, error) {
+	key := "traffic:" + clientUUID
+	if last, ok := trafficCache.Get(key); ok {
+		if state, ok := last.(trafficReminderState); ok {
+			return state, nil
+		}
+	}
+	if db == nil {
+		return trafficReminderState{}, nil
+	}
+	var stored models.TrafficReminderState
+	err := db.Where("client = ?", clientUUID).First(&stored).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			trafficCache.SetDefault(key, trafficReminderState{})
+			return trafficReminderState{}, nil
+		}
+		logger.Error("notifier", "failed to load traffic reminder state", "client", clientUUID, "error", err)
+		return trafficReminderState{}, err
+	}
+	state := trafficReminderState{
+		Cycle:     stored.Cycle,
+		Step:      stored.Step,
+		Limit:     stored.Limit,
+		Type:      stored.Type,
+		Persisted: true,
+	}
+	trafficCache.SetDefault(key, state)
+	return state, nil
+}
+
+func saveTrafficReminderState(db *gorm.DB, clientUUID string, state trafficReminderState, now time.Time) error {
+	if db == nil {
+		trafficCache.SetDefault("traffic:"+clientUUID, state)
+		return nil
+	}
+	row := models.TrafficReminderState{
+		Client:    clientUUID,
+		Cycle:     state.Cycle,
+		Step:      state.Step,
+		Limit:     state.Limit,
+		Type:      state.Type,
+		UpdatedAt: now.UTC(),
+	}
+	if err := db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "client"}},
+		DoUpdates: clause.AssignmentColumns([]string{"cycle", "step", "limit", "type", "updated_at"}),
+	}).Create(&row).Error; err != nil {
+		logger.Error("notifier", "failed to persist traffic reminder state", "client", clientUUID, "error", err)
+		return err
+	}
+	state.Persisted = true
+	trafficCache.SetDefault("traffic:"+clientUUID, state)
+	return nil
+}
+
+func updateTrafficReminderState(db *gorm.DB, clientUUID string, state trafficReminderState, now time.Time) {
+	if state.Persisted {
+		_ = saveTrafficReminderState(db, clientUUID, state, now)
+	} else {
+		trafficCache.SetDefault("traffic:"+clientUUID, state)
+	}
+}
+
+func planTrafficReminder(db *gorm.DB, c models.Client, usage trafficUsageSnapshot, startThreshold, step float64, now time.Time) (trafficReminderState, int, bool) {
+	state, err := loadTrafficReminderState(db, c.UUID)
+	if err != nil {
+		return trafficReminderState{}, 0, false
+	}
+	cycleKey := trafficreset.FromFields(c.TrafficResetDay, c.TrafficResetTime, c.TrafficResetTimezone).CycleKey(now)
+	if usage.Limit <= 0 || usage.Used <= 0 {
+		if state.Step != 0 {
+			state.Cycle = cycleKey
+			state.Limit = usage.Limit
+			state.Type = usage.Type
+			state.Step = 0
+			updateTrafficReminderState(db, c.UUID, state, now)
+		}
+		return state, 0, false
+	}
+
+	if state.Cycle != cycleKey || state.Limit != usage.Limit || state.Type != usage.Type {
+		state = trafficReminderState{
+			Cycle:     cycleKey,
+			Limit:     usage.Limit,
+			Type:      usage.Type,
+			Persisted: state.Persisted,
+		}
+		updateTrafficReminderState(db, c.UUID, state, now)
+	}
+
+	pct := float64(usage.Used) / float64(usage.Limit) * 100.0
+	curStep, reached := nextTrafficReminderPercent(pct, startThreshold, step)
+	if !reached {
+		if state.Step != 0 {
+			state.Step = 0
+			updateTrafficReminderState(db, c.UUID, state, now)
+		}
+		return state, 0, false
+	}
+
+	// 当检测到当前进度小于历史记录时（例如流量校准下调或步长调整），仅回落水位不再重复告警。
+	if curStep < state.Step {
+		state.Step = curStep
+		updateTrafficReminderState(db, c.UUID, state, now)
+		return state, 0, false
+	}
+
+	if curStep > state.Step { // 只在进入新步进时提醒一次
+		nextState := state
+		nextState.Step = curStep
+		return nextState, curStep, true
+	}
+	return state, 0, false
+}
+
+func evaluateTrafficReminder(db *gorm.DB, c models.Client, usage trafficUsageSnapshot, startThreshold, step float64, now time.Time) (int, bool) {
+	nextState, curStep, shouldNotify := planTrafficReminder(db, c, usage, startThreshold, step, now)
+	if !shouldNotify {
+		return 0, false
+	}
+	_ = saveTrafficReminderState(db, c.UUID, nextState, now)
+	return curStep, true
 }
 
 // nextTrafficReminderPercent reports the reminder mark for the current usage.
@@ -72,6 +203,10 @@ func CheckTraffic() {
 	if err := clients.PersistTrafficDisplayFields(); err != nil {
 		logger.Error("notifier", "failed to persist traffic cycle display fields", "error", err)
 	}
+	enabled, err := config.GetAs[bool](config.NotificationEnabledKey, false)
+	if err != nil || !enabled {
+		return
+	}
 	// 获取最新上报与客户端配置
 	reports := agent_runtime.GetLatestReport()
 	if len(reports) == 0 {
@@ -100,8 +235,9 @@ func CheckTraffic() {
 		return
 	}
 
+	db := dbcore.GetDBInstance()
 	now := time.Now().UTC()
-	calibrated, unavailable, err := trafficledger.CurrentCalibratedCycleState(context.Background(), dbcore.GetDBInstance(), now)
+	calibrated, unavailable, err := trafficledger.CurrentCalibratedCycleState(context.Background(), db, now)
 	if err != nil {
 		logger.Error("notifier", "failed to read calibrated traffic usage", "error", err)
 		return
@@ -120,42 +256,18 @@ func CheckTraffic() {
 			up, down = value.Up, value.Down
 		}
 		usage := currentTrafficUsage(c, up, down, now)
-		if usage.Limit <= 0 || usage.Used <= 0 {
-			continue
-		}
-
-		pct := float64(usage.Used) / float64(usage.Limit) * 100.0
-		key := "traffic:" + c.UUID
-		last, _ := trafficCache.Get(key)
-		state, _ := last.(trafficReminderState)
-		if state.Limit != usage.Limit || state.Type != usage.Type {
-			state = trafficReminderState{Limit: usage.Limit, Type: usage.Type}
-			trafficCache.SetDefault(key, state)
-		}
-		curStep, reached := nextTrafficReminderPercent(pct, startThreshold, step)
-		if !reached {
-			continue
-		}
-
-		// 修复：当检测到当前进度小于历史记录时，说明流量已重置，将基准归零
-		if curStep < state.Step {
-			state.Step = 0
-		}
-
-		if curStep > state.Step { // 只在进入新步进时提醒一次
-			state.Step = curStep
-			trafficCache.SetDefault(key, state)
-
+		if nextState, curStep, shouldNotify := planTrafficReminder(db, c, usage, startThreshold, step, now); shouldNotify {
 			msg := fmt.Sprintf("used %d%% (%s / %s), type=%s", curStep, humanBytes(usage.Used), humanBytes(usage.Limit), usage.Type)
-			// 发送通知（内部会检查 NotificationEnabled）
-			_ = messageSender.SendEvent(models.EventMessage{
+			if sendErr := messageSender.SendEvent(models.EventMessage{
 				Kind:    messageSender.KindTraffic,
 				Event:   "Traffic",
 				Clients: []models.Client{c},
 				Time:    time.Now().UTC(),
 				Emoji:   "⚠️",
 				Message: msg,
-			})
+			}); sendErr == nil {
+				_ = saveTrafficReminderState(db, c.UUID, nextState, now)
+			}
 		}
 	}
 }

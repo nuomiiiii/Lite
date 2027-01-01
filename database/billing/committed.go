@@ -58,6 +58,10 @@ func loadClientBillingMeta(ctx context.Context, db *gorm.DB, clients []string) (
 	if err := query.Find(&rows).Error; err != nil {
 		return nil, err
 	}
+	return buildClientBillingMeta(rows), nil
+}
+
+func buildClientBillingMeta(rows []models.Client) map[string]clientBillingMeta {
 	result := make(map[string]clientBillingMeta, len(rows))
 	for _, row := range rows {
 		day := trafficledger.NormalizedResetDay(row.TrafficResetDay)
@@ -65,7 +69,7 @@ func loadClientBillingMeta(ctx context.Context, db *gorm.DB, clients []string) (
 			Schedule: trafficreset.FromFields(&day, row.TrafficResetTime, row.TrafficResetTimezone),
 		}
 	}
-	return result, nil
+	return result
 }
 
 func loadClientNames(ctx context.Context, db *gorm.DB, clients []string) (map[string]string, error) {
@@ -247,12 +251,12 @@ func walkCommittedCycles(
 	snapshots map[uint64]map[string]string,
 	from, until time.Time,
 ) ([]committedCycle, error) {
-	clients := map[string]struct{}{}
+	versionsByClient := make(map[string][]models.BillingPriceVersion)
 	for _, version := range versions {
-		clients[version.Client] = struct{}{}
+		versionsByClient[version.Client] = append(versionsByClient[version.Client], version)
 	}
-	result := make([]committedCycle, 0, len(clients)*12)
-	for client := range clients {
+	result := make([]committedCycle, 0, len(versionsByClient)*12)
+	for client, clientVersions := range versionsByClient {
 		defaultDay := 1
 		reset := trafficreset.FromFields(&defaultDay, "", "")
 		if item, ok := meta[client]; ok {
@@ -260,7 +264,7 @@ func walkCommittedCycles(
 		}
 		for _, start := range iterCycleStarts(reset, from, until) {
 			end := reset.Next(start)
-			version := latestVersionForCycle(versions, client, start, end)
+			version := latestVersionForCycle(clientVersions, client, start, end)
 			if version == nil {
 				continue
 			}

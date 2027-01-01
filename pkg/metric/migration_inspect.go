@@ -40,8 +40,8 @@ func InspectSQLiteMigration(ctx context.Context, cfg Config) (SQLiteMigrationSum
 	if cfg.DB != nil {
 		db = cfg.DB
 	} else {
-		path := sqliteFilePath(cfg.DSN)
-		if path != "" && path != ":memory:" && !isMemoryDSN(cfg.DSN) {
+		path := SQLiteFilePath(cfg.DSN)
+		if path != "" && path != ":memory:" && !IsMemoryDSN(cfg.DSN) {
 			if _, err := os.Stat(path); os.IsNotExist(err) {
 				return SQLiteMigrationSummary{Layout: "empty"}, nil
 			} else if err != nil {

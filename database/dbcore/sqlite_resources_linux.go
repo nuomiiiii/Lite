@@ -4,6 +4,8 @@ package dbcore
 
 import (
 	"os"
+	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -12,12 +14,54 @@ import (
 
 func detectEffectiveMemoryBytes() int64 {
 	memoryBytes := linuxPhysicalMemoryBytes()
-	for _, path := range []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"} {
-		if limit := readPositiveMemoryLimit(path); limit > 0 && (memoryBytes <= 0 || limit < memoryBytes) {
+	for _, limitPath := range cgroupMemoryLimitCandidates() {
+		if limit := readPositiveMemoryLimit(limitPath); limit > 0 && (memoryBytes <= 0 || limit < memoryBytes) {
 			memoryBytes = limit
 		}
 	}
 	return memoryBytes
+}
+
+func cgroupMemoryLimitCandidates() []string {
+	candidates := make([]string, 0, 8)
+	seen := make(map[string]struct{})
+	add := func(p string) {
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			candidates = append(candidates, p)
+		}
+	}
+	addAncestors := func(root, rel, filename string) {
+		for cur := rel; ; {
+			add(filepath.Join(root, filepath.FromSlash(strings.TrimPrefix(cur, "/")), filename))
+			if cur == "/" || cur == "." {
+				break
+			}
+			cur = path.Dir(cur)
+		}
+	}
+	if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			fields := strings.SplitN(strings.TrimSpace(line), ":", 3)
+			if len(fields) != 3 {
+				continue
+			}
+			rel := path.Clean("/" + strings.TrimSpace(fields[2]))
+			if fields[0] == "0" && fields[1] == "" {
+				addAncestors("/sys/fs/cgroup", rel, "memory.max")
+			} else {
+				for _, ctrl := range strings.Split(fields[1], ",") {
+					if ctrl == "memory" {
+						addAncestors("/sys/fs/cgroup/memory", rel, "memory.limit_in_bytes")
+						break
+					}
+				}
+			}
+		}
+	}
+	add("/sys/fs/cgroup/memory.max")
+	add("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+	return candidates
 }
 
 func linuxPhysicalMemoryBytes() int64 {

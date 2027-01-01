@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -39,47 +40,52 @@ func getV2EventQueueLocked(uuid string) *v2EventQueue {
 }
 
 func DispatchV2Event(uuid, method string, params any) bool {
+	ok, flushExpired := DispatchV2EventDeferred(uuid, method, params)
+	if flushExpired != nil {
+		flushExpired()
+	}
+	return ok
+}
+
+// DispatchV2EventDeferred sends or enqueues a V2 event and returns any
+// pruned-expiry callback so callers holding outer delivery locks can run
+// expired-event persistence after unlocking.
+func DispatchV2EventDeferred(uuid, method string, params any) (bool, func()) {
 	if conn := GetConnectedClient(uuid); conn != nil {
 		payload := v2.Request{JSONRPC: v2.Version, Method: method, Params: params}
 		if conn.WriteJSON(payload) == nil {
-			return true
+			return true, nil
 		}
 	}
-	event := EnqueueV2Event(uuid, method, params)
-	return event.ID != ""
+	event, flushExpired := EnqueueV2EventDeferred(uuid, method, params)
+	return event.ID != "", flushExpired
 }
 
 func DispatchV2ExecEvent(uuid string, params v2.ExecParams) (queued bool, notified bool) {
-	event := EnqueueV2Event(uuid, v2.MethodAgentExec, params)
+	queued, notified, flushExpired := DispatchV2ExecEventDeferred(uuid, params)
+	if flushExpired != nil {
+		flushExpired()
+	}
+	return queued, notified
+}
+
+// DispatchV2ExecEventDeferred enqueues an agent.exec event (notifying over an
+// active WebSocket if connected) and returns any pruned-expiry callback so
+// callers holding outer delivery locks can run expired-event persistence after
+// unlocking.
+func DispatchV2ExecEventDeferred(uuid string, params v2.ExecParams) (queued bool, notified bool, flushExpired func()) {
+	event, flushExpired := EnqueueV2EventDeferred(uuid, v2.MethodAgentExec, params)
 	if event.ID == "" {
-		return false, false
+		return false, false, flushExpired
 	}
 	if conn := GetConnectedClient(uuid); conn != nil {
 		payload := v2.Request{JSONRPC: v2.Version, Method: event.Method, Params: event.Params, ID: event.ID}
 		if conn.WriteJSON(payload) == nil {
-			markV2EventHandedOff(uuid, event.ID)
-			return true, true
+			MarkV2EventHandedOff(uuid, event.ID)
+			return true, true, flushExpired
 		}
 	}
-	return true, false
-}
-
-func markV2EventHandedOff(uuid, eventID string) {
-	if uuid == "" || eventID == "" {
-		return
-	}
-	v2EventMu.Lock()
-	defer v2EventMu.Unlock()
-	q := v2EventQueues[uuid]
-	if q == nil {
-		return
-	}
-	for i := range q.events {
-		if q.events[i].ID == eventID {
-			q.events[i].HandedOff = true
-			return
-		}
-	}
+	return true, false, flushExpired
 }
 
 func DispatchV2Config(uuid string, params v2.ConfigParams) (v2.Event, bool, bool) {
@@ -105,8 +111,19 @@ func IsAgentOnline(uuid string) bool {
 }
 
 func EnqueueV2Event(uuid, method string, params any) v2.Event {
+	event, flushExpired := EnqueueV2EventDeferred(uuid, method, params)
+	if flushExpired != nil {
+		flushExpired()
+	}
+	return event
+}
+
+// EnqueueV2EventDeferred enqueues a V2 event and returns any pruned-expiry
+// callback so callers holding outer delivery locks (such as remoteDeliveryMu or
+// transfer dispatchMu) can run expired-event persistence after unlocking.
+func EnqueueV2EventDeferred(uuid, method string, params any) (v2.Event, func()) {
 	if metricstore.EntityWritesBlocked(uuid) {
-		return v2.Event{}
+		return v2.Event{}, nil
 	}
 	now := time.Now().UTC()
 	ttl := eventTTL(method, params)
@@ -124,16 +141,22 @@ func EnqueueV2Event(uuid, method string, params any) v2.Event {
 	coalesceV2EventLocked(q, event)
 	if len(q.events) >= v2EventQueueLimit {
 		v2EventMu.Unlock()
-		handleExpiredV2Events(uuid, expired)
-		return v2.Event{}
+		return v2.Event{}, deferredExpiredV2Events(uuid, expired)
 	}
 	q.events = append(q.events, event)
 	close(q.signal)
 	q.signal = make(chan struct{})
 	v2EventMu.Unlock()
-	handleExpiredV2Events(uuid, expired)
+	return event, deferredExpiredV2Events(uuid, expired)
+}
 
-	return event
+func deferredExpiredV2Events(uuid string, expired []v2.Event) func() {
+	if len(expired) == 0 {
+		return nil
+	}
+	return func() {
+		handleExpiredV2Events(uuid, expired)
+	}
 }
 
 func eventTTL(method string, params any) time.Duration {
@@ -145,8 +168,20 @@ func eventTTL(method string, params any) time.Duration {
 		ttl = 2 * time.Minute
 	case v2.MethodAgentRemote:
 		ttl = pendingRemoteEventTTL
-	case v2.MethodAgentMCPExec, v2.MethodAgentMCPFile:
-		if until := mcpParamsDeadline(params); !until.IsZero() {
+	case v2.MethodAgentMCPRenew:
+		const renewTTL = 15 * time.Second
+		ttl = renewTTL
+		if meta := extractMCPMeta(method, params); !meta.deadline.IsZero() {
+			remain := time.Until(meta.deadline)
+			if remain < time.Second {
+				remain = time.Second
+			}
+			if remain < ttl {
+				ttl = remain
+			}
+		}
+	case v2.MethodAgentMCPExec, v2.MethodAgentMCPFile, v2.MethodAgentMCPTransfer:
+		if until := extractMCPMeta(method, params).deadline; !until.IsZero() {
 			remain := time.Until(until)
 			if remain < time.Second {
 				remain = time.Second
@@ -159,24 +194,69 @@ func eventTTL(method string, params any) time.Duration {
 	return ttl
 }
 
-func mcpParamsDeadline(params any) time.Time {
-	switch typed := params.(type) {
+type mcpEventMeta struct {
+	taskID   string
+	leaseID  string
+	deadline time.Time
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func extractMCPMeta(method string, params any) mcpEventMeta {
+	switch p := params.(type) {
 	case v2.MCPExecParams:
-		return earliestMCPTime(typed.OperationDeadline, typed.ExpiresAt, typed.ExecutionLeaseDeadline)
+		return mcpEventMeta{taskID: firstNonEmpty(p.TaskID, p.OperationID), leaseID: p.LeaseID, deadline: earliestMCPTime(p.OperationDeadline, p.ExpiresAt)}
 	case *v2.MCPExecParams:
-		if typed == nil {
-			return time.Time{}
+		if p != nil {
+			return mcpEventMeta{taskID: firstNonEmpty(p.TaskID, p.OperationID), leaseID: p.LeaseID, deadline: earliestMCPTime(p.OperationDeadline, p.ExpiresAt)}
 		}
-		return earliestMCPTime(typed.OperationDeadline, typed.ExpiresAt, typed.ExecutionLeaseDeadline)
+		return mcpEventMeta{}
 	case v2.MCPFileParams:
-		return earliestMCPTime(typed.OperationDeadline, typed.ExpiresAt, typed.ExecutionLeaseDeadline)
+		return mcpEventMeta{taskID: firstNonEmpty(p.TaskID, p.OperationID), leaseID: p.LeaseID, deadline: earliestMCPTime(p.OperationDeadline, p.ExpiresAt)}
 	case *v2.MCPFileParams:
-		if typed == nil {
-			return time.Time{}
+		if p != nil {
+			return mcpEventMeta{taskID: firstNonEmpty(p.TaskID, p.OperationID), leaseID: p.LeaseID, deadline: earliestMCPTime(p.OperationDeadline, p.ExpiresAt)}
 		}
-		return earliestMCPTime(typed.OperationDeadline, typed.ExpiresAt, typed.ExecutionLeaseDeadline)
-	default:
-		return time.Time{}
+		return mcpEventMeta{}
+	case v2.MCPTransferParams:
+		return mcpEventMeta{taskID: firstNonEmpty(p.TaskID, p.OperationID), leaseID: p.LeaseID, deadline: earliestMCPTime(p.OperationDeadline, p.ExpiresAt)}
+	case *v2.MCPTransferParams:
+		if p != nil {
+			return mcpEventMeta{taskID: firstNonEmpty(p.TaskID, p.OperationID), leaseID: p.LeaseID, deadline: earliestMCPTime(p.OperationDeadline, p.ExpiresAt)}
+		}
+		return mcpEventMeta{}
+	case v2.MCPRenewParams:
+		return mcpEventMeta{leaseID: p.LeaseID, deadline: p.ExecutionLeaseDeadline}
+	case *v2.MCPRenewParams:
+		if p != nil {
+			return mcpEventMeta{leaseID: p.LeaseID, deadline: p.ExecutionLeaseDeadline}
+		}
+		return mcpEventMeta{}
+	}
+	var generic struct {
+		TaskID                 string    `json:"task_id"`
+		OperationID            string    `json:"operation_id"`
+		LeaseID                string    `json:"lease_id"`
+		OperationDeadline      time.Time `json:"operation_deadline"`
+		ExpiresAt              time.Time `json:"expires_at"`
+		ExecutionLeaseDeadline time.Time `json:"execution_lease_deadline"`
+	}
+	if bindV2EventParams(params, &generic) != nil {
+		return mcpEventMeta{}
+	}
+	deadline := earliestMCPTime(generic.OperationDeadline, generic.ExpiresAt)
+	if method == v2.MethodAgentMCPRenew {
+		deadline = generic.ExecutionLeaseDeadline
+	}
+	return mcpEventMeta{
+		taskID:   firstNonEmpty(generic.TaskID, generic.OperationID),
+		leaseID:  generic.LeaseID,
+		deadline: deadline,
 	}
 }
 
@@ -218,6 +298,12 @@ func coalesceV2EventLocked(q *v2EventQueue, event v2.Event) {
 func v2EventCoalesceKey(event v2.Event) string {
 	if event.Method == v2.MethodAgentConfig {
 		return v2.MethodAgentConfig
+	}
+	if event.Method == v2.MethodAgentMCPRenew {
+		if leaseID := extractMCPMeta(event.Method, event.Params).leaseID; leaseID != "" {
+			return v2.MethodAgentMCPRenew + ":" + leaseID
+		}
+		return ""
 	}
 	if event.Method != v2.MethodAgentPing && event.Method != v2.MethodAgentRoute {
 		return ""
@@ -367,10 +453,10 @@ func handleExpiredV2Events(uuid string, events []v2.Event) {
 		return
 	}
 	for _, event := range events {
-		if event.Method != v2.MethodAgentExec && event.Method != v2.MethodAgentMCPExec && event.Method != v2.MethodAgentMCPFile {
+		if event.Method != v2.MethodAgentExec && event.Method != v2.MethodAgentMCPExec && event.Method != v2.MethodAgentMCPFile && event.Method != v2.MethodAgentMCPTransfer {
 			continue
 		}
-		if event.Method == v2.MethodAgentExec && event.HandedOff {
+		if event.HandedOff {
 			continue
 		}
 		taskID := ExecTaskID(event)
@@ -463,86 +549,18 @@ func ExecTaskID(event v2.Event) string {
 }
 
 func MCPTaskID(event v2.Event) string {
-	switch p := event.Params.(type) {
-	case v2.MCPExecParams:
-		if p.TaskID != "" {
-			return p.TaskID
-		}
-		return p.OperationID
-	case *v2.MCPExecParams:
-		if p == nil {
-			return ""
-		}
-		if p.TaskID != "" {
-			return p.TaskID
-		}
-		return p.OperationID
-	case v2.MCPFileParams:
-		if p.TaskID != "" {
-			return p.TaskID
-		}
-		return p.OperationID
-	case *v2.MCPFileParams:
-		if p == nil {
-			return ""
-		}
-		if p.TaskID != "" {
-			return p.TaskID
-		}
-		return p.OperationID
-	}
-	var exec v2.MCPExecParams
-	if err := bindV2EventParams(event.Params, &exec); err == nil {
-		if exec.TaskID != "" {
-			return exec.TaskID
-		}
-		return exec.OperationID
-	}
-	var file v2.MCPFileParams
-	if err := bindV2EventParams(event.Params, &file); err != nil {
-		return ""
-	}
-	if file.TaskID != "" {
-		return file.TaskID
-	}
-	return file.OperationID
+	return extractMCPMeta(event.Method, event.Params).taskID
 }
 
 func MCPEventLeaseID(event v2.Event) string {
 	switch event.Method {
-	case v2.MethodAgentMCPExec:
-		switch p := event.Params.(type) {
-		case v2.MCPExecParams:
-			return p.LeaseID
-		case *v2.MCPExecParams:
-			if p != nil {
-				return p.LeaseID
-			}
-			return ""
-		}
-		var params v2.MCPExecParams
-		if bindV2EventParams(event.Params, &params) == nil {
-			return params.LeaseID
-		}
-	case v2.MethodAgentMCPFile:
-		switch p := event.Params.(type) {
-		case v2.MCPFileParams:
-			return p.LeaseID
-		case *v2.MCPFileParams:
-			if p != nil {
-				return p.LeaseID
-			}
-			return ""
-		}
-		var params v2.MCPFileParams
-		if bindV2EventParams(event.Params, &params) == nil {
-			return params.LeaseID
-		}
+	case v2.MethodAgentMCPExec, v2.MethodAgentMCPFile, v2.MethodAgentMCPTransfer:
+		return extractMCPMeta(event.Method, event.Params).leaseID
 	}
 	return ""
 }
 
-// RemoveMCPWorkEventsByLeaseID drops undelivered exec/file work for one grant.
+// RemoveMCPWorkEventsByLeaseID drops undelivered exec/file/transfer work for one grant.
 // Cancel/renew/revoke stay so an in-progress interrupt can still reach the Agent.
 func RemoveMCPWorkEventsByLeaseID(leaseID string) []RemovedV2Event {
 	if leaseID == "" {
@@ -557,7 +575,7 @@ func RemoveMCPWorkEventsByLeaseID(leaseID string) []RemovedV2Event {
 		}
 		filtered := q.events[:0]
 		for _, event := range q.events {
-			if (event.Method == v2.MethodAgentMCPExec || event.Method == v2.MethodAgentMCPFile) && MCPEventLeaseID(event) == leaseID {
+			if (event.Method == v2.MethodAgentMCPExec || event.Method == v2.MethodAgentMCPFile || event.Method == v2.MethodAgentMCPTransfer) && MCPEventLeaseID(event) == leaseID {
 				removed = append(removed, RemovedV2Event{UUID: uuid, Event: event})
 				continue
 			}
@@ -622,7 +640,7 @@ func RemoveV2EventsByTaskID(uuid, taskID string) {
 		switch event.Method {
 		case v2.MethodAgentExec:
 			id = ExecTaskID(event)
-		case v2.MethodAgentMCPExec, v2.MethodAgentMCPFile:
+		case v2.MethodAgentMCPExec, v2.MethodAgentMCPFile, v2.MethodAgentMCPTransfer:
 			id = MCPTaskID(event)
 		}
 		if id == taskID {
@@ -720,7 +738,29 @@ func takeV2EventsLocked(q *v2EventQueue, limit int) []v2.Event {
 	return events
 }
 
+func MarkV2EventHandedOff(uuid, eventID string) {
+	if uuid == "" || eventID == "" {
+		return
+	}
+	v2EventMu.Lock()
+	defer v2EventMu.Unlock()
+	q := v2EventQueues[uuid]
+	if q == nil {
+		return
+	}
+	for i := range q.events {
+		if q.events[i].ID == eventID {
+			q.events[i].HandedOff = true
+			return
+		}
+	}
+}
+
 func WaitV2Events(uuid string, ackIDs []string, timeout time.Duration) []v2.Event {
+	return WaitV2EventsContext(context.Background(), uuid, ackIDs, timeout)
+}
+
+func WaitV2EventsContext(ctx context.Context, uuid string, ackIDs []string, timeout time.Duration) []v2.Event {
 	if metricstore.EntityWritesBlocked(uuid) {
 		return nil
 	}
@@ -740,7 +780,12 @@ func WaitV2Events(uuid string, ackIDs []string, timeout time.Duration) []v2.Even
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
+	case <-ctx.Done():
+		return nil
 	case <-signal:
 	case <-timer.C:
 	}

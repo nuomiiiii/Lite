@@ -56,7 +56,7 @@ type ReturnRouteStatus struct {
 	TaskId                 uint            `json:"task_id" gorm:"primaryKey"`
 	Task                   ReturnRouteTask `json:"-" gorm:"foreignKey:TaskId;references:Id;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
 	CurrentLine            string          `json:"current_line" gorm:"type:varchar(32)"`
-	State                  string          `json:"state" gorm:"type:varchar(16);not null;default:'pending'"`
+	State                  string          `json:"state" gorm:"type:varchar(16);not null;default:'pending';index"`
 	Confidence             float64         `json:"confidence" gorm:"type:decimal(5,4);not null;default:0"`
 	ASNPath                StringArray     `json:"asn_path" gorm:"type:longtext"`
 	RoutePath              StringArray     `json:"route_path" gorm:"type:longtext"`
@@ -80,7 +80,7 @@ type ReturnRouteStatus struct {
 
 // ReturnRouteEvent is written only for confirmed switches and recoveries.
 type ReturnRouteEvent struct {
-	Id           uint            `json:"id" gorm:"primaryKey;autoIncrement"`
+	Id           uint            `json:"id" gorm:"primaryKey;autoIncrement;index:idx_rr_events_kind_time_id,priority:3"`
 	TaskId       uint            `json:"task_id" gorm:"not null;index"`
 	Task         ReturnRouteTask `json:"-" gorm:"foreignKey:TaskId;references:Id;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
 	Client       string          `json:"client" gorm:"type:varchar(36);not null;index"`
@@ -90,14 +90,14 @@ type ReturnRouteEvent struct {
 	Target       string          `json:"target" gorm:"type:varchar(255)"`
 	IPVersion    int             `json:"ip_version" gorm:"type:int"`
 	ExpectedLine string          `json:"expected_line" gorm:"type:varchar(32);index"`
-	Kind         string          `json:"kind" gorm:"type:varchar(32);not null;index"`
+	Kind         string          `json:"kind" gorm:"type:varchar(32);not null;index:idx_rr_events_kind_time_id,priority:1"`
 	FromLine     string          `json:"from_line" gorm:"type:varchar(32)"`
 	ToLine       string          `json:"to_line" gorm:"type:varchar(32);not null;index"`
 	Confidence   float64         `json:"confidence" gorm:"type:decimal(5,4);not null"`
 	ASNPath      StringArray     `json:"asn_path" gorm:"type:longtext"`
 	RoutePath    StringArray     `json:"route_path" gorm:"type:longtext"`
 	Detail       string          `json:"detail,omitempty" gorm:"type:longtext"`
-	OccurredAt   time.Time       `json:"occurred_at" gorm:"not null;index"`
+	OccurredAt   time.Time       `json:"occurred_at" gorm:"not null;index;index:idx_rr_events_kind_time_id,priority:2"`
 }
 
 // ReturnRouteProbeSample is a short-lived normalized probe used for mainland reachability.
@@ -125,7 +125,7 @@ type ReturnRouteReachabilityStatus struct {
 	Client            string      `json:"client" gorm:"type:varchar(36);not null;uniqueIndex:idx_rr_reachability_client_ip,priority:1"`
 	IPVersion         int         `json:"ip_version" gorm:"type:int;not null;uniqueIndex:idx_rr_reachability_client_ip,priority:2"`
 	State             string      `json:"state" gorm:"type:varchar(24);not null;default:'normal'"`
-	Display           string      `json:"display" gorm:"type:varchar(24);not null;default:''"`
+	Display           string      `json:"display" gorm:"type:varchar(24);not null;default:'';index"`
 	FailedCarriers    StringArray `json:"failed_carriers" gorm:"type:longtext"`
 	CarrierEvidence   string      `json:"carrier_evidence" gorm:"type:longtext"`
 	HighConfidence    bool        `json:"high_confidence" gorm:"type:boolean;not null;default:false"`

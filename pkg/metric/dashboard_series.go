@@ -63,9 +63,9 @@ func (s *Store) foldSQLiteV4RawDashboardSnapshot(ctx context.Context, query Aggr
 	return tx.Commit()
 }
 
-func (s *Store) foldSQLiteV4RawDashboard(ctx context.Context, q querier, query AggregateQuery, groups map[rollupKey]*rollupBucket) error {
+func (s *Store) foldSQLiteV4RawDashboard(ctx context.Context, tx *sql.Tx, query AggregateQuery, groups map[rollupKey]*rollupBucket) error {
 	filter := query.Query.normalized()
-	series, err := s.sqliteV4MatchingSeries(ctx, q, filter.MetricName, filter.EntityID, filter.Tags)
+	series, err := s.sqliteV4MatchingSeries(ctx, tx, filter.MetricName, filter.EntityID, filter.Tags)
 	if err != nil || len(series) == 0 {
 		return err
 	}
@@ -81,7 +81,7 @@ func (s *Store) foldSQLiteV4RawDashboard(ctx context.Context, q querier, query A
 	// series so a rewritten hot value still wins without a fleet-sized key map.
 	hotMinimum := make(map[int64]int64)
 	hotArgs := append(append([]any{}, seriesArgs...), startNano, endNano)
-	hotMinRows, err := q.QueryContext(ctx, fmt.Sprintf(
+	hotMinRows, err := tx.QueryContext(ctx, fmt.Sprintf(
 		`SELECT series_id, MIN(ts_nano) FROM %s WHERE series_id IN (%s) AND ts_nano >= ? AND ts_nano <= ? GROUP BY series_id`,
 		s.tables.pointValues, seriesWhere,
 	), hotArgs...)
@@ -106,29 +106,31 @@ func (s *Store) foldSQLiteV4RawDashboard(ctx context.Context, q querier, query A
 
 	overlappingSeries := make(map[int64]struct{})
 	blockArgs := append(append([]any{}, seriesArgs...), startNano, endNano)
-	blockMaxRows, err := q.QueryContext(ctx, fmt.Sprintf(
-		`SELECT series_id, MAX(end_nano) FROM %s WHERE series_id IN (%s) AND end_nano >= ? AND start_nano <= ? GROUP BY series_id`,
-		s.tables.pointBlocks, seriesWhere,
-	), blockArgs...)
-	if err != nil {
-		return err
-	}
-	for blockMaxRows.Next() {
-		var seriesID, maximum int64
-		if err := blockMaxRows.Scan(&seriesID, &maximum); err != nil {
+	if len(hotMinimum) > 0 {
+		blockMaxRows, err := tx.QueryContext(ctx, fmt.Sprintf(
+			`SELECT series_id, MAX(end_nano) FROM %s WHERE series_id IN (%s) AND end_nano >= ? AND start_nano <= ? GROUP BY series_id`,
+			s.tables.pointBlocks, seriesWhere,
+		), blockArgs...)
+		if err != nil {
+			return err
+		}
+		for blockMaxRows.Next() {
+			var seriesID, maximum int64
+			if err := blockMaxRows.Scan(&seriesID, &maximum); err != nil {
+				_ = blockMaxRows.Close()
+				return err
+			}
+			if minimum, ok := hotMinimum[seriesID]; ok && maximum >= minimum {
+				overlappingSeries[seriesID] = struct{}{}
+			}
+		}
+		if err := blockMaxRows.Err(); err != nil {
 			_ = blockMaxRows.Close()
 			return err
 		}
-		if minimum, ok := hotMinimum[seriesID]; ok && maximum >= minimum {
-			overlappingSeries[seriesID] = struct{}{}
+		if err := blockMaxRows.Close(); err != nil {
+			return err
 		}
-	}
-	if err := blockMaxRows.Err(); err != nil {
-		_ = blockMaxRows.Close()
-		return err
-	}
-	if err := blockMaxRows.Close(); err != nil {
-		return err
 	}
 
 	hotOverrides := make(map[sqliteV4PointKey]struct{})
@@ -139,7 +141,7 @@ func (s *Store) foldSQLiteV4RawDashboard(ctx context.Context, q querier, query A
 		}
 		overlapWhere, overlapArgs := sqliteV4SeriesIDClause(overlapSeries)
 		overlapArgs = append(overlapArgs, startNano, endNano)
-		rows, err := q.QueryContext(ctx, fmt.Sprintf(
+		rows, err := tx.QueryContext(ctx, fmt.Sprintf(
 			`SELECT series_id, ts_nano FROM %s WHERE series_id IN (%s) AND ts_nano >= ? AND ts_nano <= ?`,
 			s.tables.pointValues, overlapWhere,
 		), overlapArgs...)
@@ -178,9 +180,9 @@ func (s *Store) foldSQLiteV4RawDashboard(ctx context.Context, q querier, query A
 		bucket.addMetricPoint(series.metricName, value, timestamp)
 	}
 
-	blockRows, err := q.QueryContext(ctx, fmt.Sprintf(
+	blockRows, err := tx.QueryContext(ctx, fmt.Sprintf(
 		`SELECT b.series_id, b.start_nano, b.end_nano, b.point_count, b.codec, b.checksum, b.payload,
-		        b.axis_id, a.codec, a.checksum, a.payload
+		        b.axis_id, a.codec, a.checksum
 		 FROM %s AS b LEFT JOIN %s AS a ON a.id = b.axis_id
 		 WHERE b.series_id IN (%s) AND b.end_nano >= ? AND b.start_nano <= ?`,
 		s.tables.pointBlocks, s.tables.pointAxes, seriesWhere,
@@ -194,14 +196,13 @@ func (s *Store) foldSQLiteV4RawDashboard(ctx context.Context, q querier, query A
 		var checksum int64
 		var payload []byte
 		var axisID, axisCodec, axisChecksum sql.NullInt64
-		var axisPayload []byte
-		if err := blockRows.Scan(&seriesID, &blockStart, &blockEnd, &count, &codec, &checksum, &payload, &axisID, &axisCodec, &axisChecksum, &axisPayload); err != nil {
+		if err := blockRows.Scan(&seriesID, &blockStart, &blockEnd, &count, &codec, &checksum, &payload, &axisID, &axisCodec, &axisChecksum); err != nil {
 			_ = blockRows.Close()
 			return err
 		}
 		seriesItem := seriesByID[seriesID]
-		first, last, err := s.visitSQLiteDashboardPointBlock(ctx, codec, count, uint32(checksum), payload,
-			axisID, axisCodec, axisChecksum, axisPayload, func(timestamp int64, valueBits uint64) error {
+		first, last, err := s.visitSQLiteDashboardPointBlockTx(ctx, tx, codec, count, uint32(checksum), payload,
+			axisID, axisCodec, axisChecksum, func(timestamp int64, valueBits uint64) error {
 				if timestamp < startNano || timestamp > endNano {
 					return nil
 				}
@@ -228,7 +229,7 @@ func (s *Store) foldSQLiteV4RawDashboard(ctx context.Context, q querier, query A
 		return err
 	}
 
-	hotRows, err := q.QueryContext(ctx, fmt.Sprintf(
+	hotRows, err := tx.QueryContext(ctx, fmt.Sprintf(
 		`SELECT series_id, ts_nano, value FROM %s WHERE series_id IN (%s) AND ts_nano >= ? AND ts_nano <= ?`,
 		s.tables.pointValues, seriesWhere,
 	), hotArgs...)

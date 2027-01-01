@@ -20,7 +20,8 @@ func TestDispatchUsesRemoteExecGate(t *testing.T) {
 		"remote.RemoteManagementEnabled()",
 		"remote.AgentRemoteAllowed(",
 		"bindThenDeliver(",
-		"agent.DispatchV2ExecEvent(",
+		"agent.DispatchV2ExecEventDeferred(",
+		"deferredFlushes",
 		"tasks.SaveTaskResults(",
 		"v2.RemoteManagementClosedTaskResult",
 	} {

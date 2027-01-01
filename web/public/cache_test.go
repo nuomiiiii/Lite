@@ -33,7 +33,9 @@ func TestStaticCacheHeaders(t *testing.T) {
 		{"/assets/entry-main-abcdef.js", "public, max-age=31536000, immutable"},
 		{"/assets/logo.png", ""},
 		{"/assets/logo/os-ubuntu.svg", ""},
+		{"/assets//logo/os-ubuntu.svg", ""},
 		{"/assets/flags/CN.svg", ""},
+		{"/assets//flags/CN.svg", ""},
 	}
 	for _, test := range tests {
 		recorder := httptest.NewRecorder()

@@ -16,7 +16,7 @@ import (
 )
 
 func GetAllSessions() (sessions []models.Session, err error) {
-	db := dbcore.GetDBInstance()
+	db := dbcore.GetReadDBInstance()
 	err = db.Find(&sessions).Error
 	if err != nil {
 		return nil, err

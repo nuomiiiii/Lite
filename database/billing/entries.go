@@ -99,6 +99,9 @@ func createAddonEntry(ctx context.Context, db *gorm.DB, input TrafficResetInput,
 		}
 		return tx.Create(&result).Error
 	})
+	if err == nil {
+		InvalidateCache()
+	}
 	return result, err
 }
 
@@ -143,6 +146,9 @@ func VoidEntry(ctx context.Context, db *gorm.DB, id uint64, reason, operator str
 		}
 		return tx.Create(&result).Error
 	})
+	if err == nil {
+		InvalidateCache()
+	}
 	return result, err
 }
 

@@ -1,6 +1,7 @@
 package accounts
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -11,10 +12,6 @@ import (
 	"github.com/nuomiiiii/lite/database/models"
 	"gorm.io/gorm"
 )
-
-// OnUserSecurityChanged is kept for older callers. Prefer AddUserSecurityListener
-// so human remote grants and MCP leases can both subscribe.
-var OnUserSecurityChanged func(userUUID string)
 
 var (
 	userSecurityMu        sync.Mutex
@@ -60,13 +57,9 @@ func notifyUserSecurityChanged(uuid string) {
 	bumpUserSecurityEpoch(uuid)
 	userSecurityMu.Lock()
 	listeners := append([]func(string){}, userSecurityListeners...)
-	legacy := OnUserSecurityChanged
 	userSecurityMu.Unlock()
 	for _, fn := range listeners {
 		fn(uuid)
-	}
-	if legacy != nil {
-		legacy(uuid)
 	}
 }
 
@@ -96,14 +89,14 @@ func CheckPassword(username, passwd string) (uuid string, success bool) {
 }
 
 func AuthenticatePassword(username, passwd, clientIP string) (uuid string, err error) {
-	if loginThrottled(clientIP, username) {
+	if LoginThrottled(clientIP, username) {
 		return "", ErrPasswordBusy
 	}
 	db := dbcore.GetDBInstance()
 	var user models.User
 	result := db.Where("username = ?", username).First(&user)
 	if result.Error != nil {
-		recordLoginFailure(clientIP, username)
+		RecordLoginFailure(clientIP, username)
 		return "", ErrPasswordInvalid
 	}
 	ok, verifyErr := verifyPasswordLimited(passwd, user.Passwd)
@@ -111,7 +104,7 @@ func AuthenticatePassword(username, passwd, clientIP string) (uuid string, err e
 		return "", verifyErr
 	}
 	if !ok {
-		recordLoginFailure(clientIP, username)
+		RecordLoginFailure(clientIP, username)
 		return "", ErrPasswordInvalid
 	}
 	maybeUpgradeLegacyPassword(user.UUID, passwd, user.Passwd)
@@ -221,11 +214,18 @@ func GetUserBySSO(ssoID string) (user models.User, err error) {
 	return models.User{}, fmt.Errorf("用户不存在：%s", ssoID)
 }
 
-func BindingExternalAccount(uuid string, sso_id string) error {
+// BindExternalAccountIfUnbound atomically binds ssoID only when the user has
+// no existing external account, closing concurrent-bind overwrite races.
+func BindExternalAccountIfUnbound(uuid, ssoID string) error {
 	db := dbcore.GetDBInstance()
-	err := db.Model(&models.User{}).Where("uuid = ?", uuid).Update("sso_id", sso_id).Error
-	if err != nil {
-		return err
+	res := db.Model(&models.User{}).
+		Where("uuid = ? AND (sso_id = '' OR sso_id IS NULL)", uuid).
+		Update("sso_id", ssoID)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return errors.New("external account is already bound")
 	}
 	InvalidateUserCache(uuid)
 	return nil

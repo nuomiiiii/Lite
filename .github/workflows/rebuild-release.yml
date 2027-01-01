@@ -60,6 +60,13 @@ jobs:
           gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null
 
           FRONTEND_REF="${FRONTEND_REF:-$VERSION}"
+          THEME_REF="${THEME_REF:-main}"
+          for ref_val in "$FRONTEND_REF" "$THEME_REF"; do
+            if [[ ! "$ref_val" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$ref_val" == -* ]] || [[ "$ref_val" == *".."* ]]; then
+              echo "Invalid git ref: $ref_val" >&2
+              exit 1
+            fi
+          done
           OWNER="${GITHUB_REPOSITORY_OWNER}"
           WEB_REPO="${OWNER}/Lite-web"
           if git ls-remote --exit-code "https://github.com/${WEB_REPO}.git" "refs/tags/${FRONTEND_REF}" >/dev/null; then

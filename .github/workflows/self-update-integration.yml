@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       target_version:
-        description: Released version that the old build must update to
+        description: Released version that the baseline build must update to
         required: true
-        default: 2.2.3
+        default: 2.3.0
         type: string
       target_hash:
         description: Exact seven-character identifier of the released build
@@ -22,12 +22,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-
-      - name: Checkout field build that starts the update
-        uses: actions/checkout@v4
-        with:
-          ref: 78518cc489fb29d66b963daf7e1461ff1cb62f90
-          path: self-update-old-source
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -54,7 +48,7 @@ jobs:
       - name: Run updater unit tests
         run: go test ./pkg/selfupdate ./web/rpc/jsonrpc
 
-      - name: Build old and candidate static binaries
+      - name: Build baseline and candidate static binaries
         env:
           GOOS: linux
           GOARCH: amd64
@@ -65,18 +59,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          [[ "$TARGET_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid target_version: $TARGET_VERSION" >&2; exit 1; }
+          [[ "$TARGET_HASH" =~ ^[A-Za-z0-9]{7}$ ]] || { echo "Invalid target_hash: $TARGET_HASH" >&2; exit 1; }
           mkdir -p self-update-test
-          # Keep the 78518cc updater logic intact while serving its test
-          # manifest locally so the candidate can be validated before release.
-          sed -i \
-            's#https://github.com/[^/]*/[^/]*/releases/download#http://127.0.0.1:28999/releases/download#' \
-            self-update-old-source/pkg/selfupdate/manifest.go
-          (
-            cd self-update-old-source
-            go build -trimpath \
-              -ldflags='-s -w -X github.com/nuomiiiii/lite/utils.CurrentVersion=2.2.2 -X github.com/nuomiiiii/lite/utils.VersionHash=78518cc' \
-              -o ../self-update-test/komari-old .
-          )
+          go build -trimpath \
+            -ldflags='-s -w -X github.com/nuomiiiii/lite/utils.CurrentVersion=2.2.9 -X github.com/nuomiiiii/lite/utils.VersionHash=base000 -X github.com/nuomiiiii/lite/pkg/selfupdate.releaseBaseURL=http://127.0.0.1:28999/releases/download' \
+            -o self-update-test/Lite-old .
           go build -trimpath \
             -ldflags="-s -w -X github.com/nuomiiiii/lite/utils.CurrentVersion=${TARGET_VERSION} -X github.com/nuomiiiii/lite/utils.VersionHash=${TARGET_HASH}" \
             -o self-update-test/Lite-new .
@@ -103,7 +91,6 @@ jobs:
             }],
           };
           fs.writeFileSync(path.join(dir, "lite-update.json"), JSON.stringify(manifest));
-          fs.writeFileSync(path.join(dir, "komari-update.json"), JSON.stringify(manifest));
           NODE
 
       - name: Smoke test static binary on mainstream distributions
@@ -130,7 +117,7 @@ jobs:
           ROOT=/tmp/lite-self-update-integration
           SUCCESS_SERVICE=lite-update-success.service
           ROLLBACK_SERVICE=lite-update-rollback.service
-          HTTPS_SERVICE=lite-update-old-https.service
+          HTTPS_SERVICE=lite-update-https.service
           FAILURE_SERVICE=lite-update-rollback-failed.service
 
           python3 -m http.server 28999 --bind 127.0.0.1 --directory self-update-test/repository >/tmp/lite-self-update-assets.log 2>&1 &
@@ -152,18 +139,18 @@ jobs:
             local name=$1 service=$2 port=$3
             local case_root="$ROOT/$name"
             sudo mkdir -p "$case_root/data" "$case_root/.lite-update/jobs/test"
-            sudo cp self-update-test/komari-old "$case_root/komari"
+            sudo cp self-update-test/Lite-old "$case_root/Lite"
             sudo cp self-update-test/Lite-new "$case_root/.lite-update/jobs/test/candidate"
-            sudo chmod 0755 "$case_root/komari" "$case_root/.lite-update/jobs/test/candidate"
+            sudo chmod 0755 "$case_root/Lite" "$case_root/.lite-update/jobs/test/candidate"
             sudo tee "/etc/systemd/system/$service" >/dev/null <<UNIT
           [Unit]
-          Description=Komari self-update integration case
+          Description=Lite self-update integration case
           After=network.target
 
           [Service]
           Type=simple
           WorkingDirectory=$case_root
-          ExecStart=$case_root/komari server -l 127.0.0.1:$port
+          ExecStart=$case_root/Lite server -l 127.0.0.1:$port
           Restart=always
           User=root
           Environment=LITE_DEPLOYMENT=linux
@@ -178,7 +165,7 @@ jobs:
               if curl -fsS "http://127.0.0.1:$port/api/install/status" >/dev/null; then
                 curl -fsS \
                   -H 'Content-Type: application/json' \
-                  --data '{"username":"integration","password":"Integration-test1","sitename":"Komari","description":"","metric_dsn":"./data/metrics.db"}' \
+                  --data '{"username":"integration","password":"Integration-test1","sitename":"Lite","description":"","metric_dsn":"./data/metrics.db"}' \
                   "http://127.0.0.1:$port/api/install/complete" >/dev/null
                 break
               fi
@@ -197,25 +184,20 @@ jobs:
             sudo systemd-run \
               --unit="$unit" \
               --no-block \
-              --property=Restart=on-failure \
-              --property=RestartSec=3s \
               "$case_root/.lite-update/jobs/test/candidate" \
               _self-update-helper "$case_root/.lite-update/jobs/test/helper.json"
           }
 
           wait_result() {
             local name=$1 expected=$2
-            local result_lite="$ROOT/$name/.lite-update/last-result.json"
-            local result_legacy="$ROOT/$name/.komari-update/last-result.json"
+            local result="$ROOT/$name/.lite-update/last-result.json"
             for _ in $(seq 1 120); do
-              for result in "$result_lite" "$result_legacy"; do
-                if sudo test -f "$result" && sudo grep -q '"status": "'"$expected"'"' "$result"; then
-                  return 0
-                fi
-              done
+              if sudo test -f "$result" && sudo grep -q '"status": "'"$expected"'"' "$result"; then
+                return 0
+              fi
               sleep 1
             done
-            sudo cat "$result_lite" "$result_legacy" 2>/dev/null || true
+            sudo cat "$result" 2>/dev/null || true
             return 1
           }
 
@@ -243,15 +225,15 @@ jobs:
           sudo tee "$ROOT/success/.lite-update/jobs/test/helper.json" >/dev/null <<JSON
           {
             "job_id": "integration-success",
-            "current_executable": "$ROOT/success/komari",
+            "current_executable": "$ROOT/success/Lite",
             "candidate_executable": "$ROOT/success/.lite-update/jobs/test/candidate",
             "data_dir": "$ROOT/success/data",
             "service": "$SUCCESS_SERVICE",
             "health_url": "http://127.0.0.1:28774/api/version",
             "expected_version": "$TARGET_VERSION",
             "expected_hash": "$TARGET_HASH",
-            "previous_version": "2.2.2",
-            "previous_hash": "78518cc",
+            "previous_version": "2.2.9",
+            "previous_hash": "base000",
             "update_root": "$ROOT/success/.lite-update",
             "backup_root": "$ROOT/success/backup/self-update-integration-success",
             "health_timeout": 30000000000,
@@ -267,15 +249,15 @@ jobs:
           sudo tee "$ROOT/rollback/.lite-update/jobs/test/helper.json" >/dev/null <<JSON
           {
             "job_id": "integration-rollback",
-            "current_executable": "$ROOT/rollback/komari",
+            "current_executable": "$ROOT/rollback/Lite",
             "candidate_executable": "$ROOT/rollback/.lite-update/jobs/test/candidate",
             "data_dir": "$ROOT/rollback/data",
             "service": "$ROLLBACK_SERVICE",
             "health_url": "http://127.0.0.1:28775/api/version",
             "expected_version": "9.9.9",
             "expected_hash": "bad9999",
-            "previous_version": "2.2.2",
-            "previous_hash": "78518cc",
+            "previous_version": "2.2.9",
+            "previous_hash": "base000",
             "update_root": "$ROOT/rollback/.lite-update",
             "backup_root": "$ROOT/rollback/backup/self-update-integration-rollback",
             "health_timeout": 8000000000,
@@ -284,16 +266,14 @@ jobs:
           JSON
           schedule_helper rollback lite-self-update-integration-rollback
           wait_result rollback rolled_back
-          curl -fsS http://127.0.0.1:28775/api/version | jq -e '(.data // .) | .version == "2.2.2" and .hash == "78518cc"'
+          curl -fsS http://127.0.0.1:28775/api/version | jq -e '(.data // .) | .version == "2.2.9" and .hash == "base000"'
           assert_service_active "$ROLLBACK_SERVICE"
 
-          # Reproduce the field deployment: build 78518cc creates the old
-          # Restart=on-failure unit, while the released binary runs the helper.
-          create_case old-https "$HTTPS_SERVICE" 27777
-          HTTPS_ROOT="$ROOT/old-https"
+          create_case https "$HTTPS_SERVICE" 27777
+          HTTPS_ROOT="$ROOT/https"
           sudo mkdir -p "$HTTPS_ROOT/data/tls"
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-            -subj '/CN=Komari self-update test CA' \
+            -subj '/CN=Lite self-update test CA' \
             -keyout /tmp/lite-self-update-ca.key \
             -out /tmp/lite-self-update-ca.crt >/dev/null 2>&1
           openssl req -newkey rsa:2048 -nodes \
@@ -314,7 +294,7 @@ jobs:
           sudo cp /tmp/lite-self-update-server.key "$HTTPS_ROOT/data/tls/server.key"
           sudo chmod 0600 "$HTTPS_ROOT/data/tls/server.crt" "$HTTPS_ROOT/data/tls/server.key"
 
-          HTTPS_COOKIE=/tmp/lite-self-update-old-https.cookies
+          HTTPS_COOKIE=/tmp/lite-self-update-https.cookies
           curl -fsS -c "$HTTPS_COOKIE" \
             -H 'Content-Type: application/json' \
             --data '{"username":"integration","password":"Integration-test1","twofa_code":""}' \
@@ -336,14 +316,7 @@ jobs:
             --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"admin:startSelfUpdate\",\"params\":{\"version\":\"$TARGET_VERSION\",\"version_hash\":\"$TARGET_HASH\"}}" \
             https://127.0.0.1:36888/api/rpc2)"
           jq -e '.result.status == "scheduled"' <<<"$update_response"
-          old_job_id="$(jq -r '.result.job_id' <<<"$update_response")"
-          old_helper_unit="komari-self-update-${old_job_id}.service"
-          for _ in $(seq 1 10); do
-            sudo systemctl show "$old_helper_unit" >/dev/null 2>&1 && break
-            sleep 0.2
-          done
-          [ "$(sudo systemctl show "$old_helper_unit" --property=Restart --value)" = "on-failure" ]
-          wait_result old-https succeeded
+          wait_result https succeeded
           curl -kfsS https://127.0.0.1:36888/api/version | jq -e --arg version "$TARGET_VERSION" --arg hash "$TARGET_HASH" '(.data // .) | .version == $version and .hash == $hash'
           assert_service_active "$HTTPS_SERVICE"
 
@@ -364,15 +337,15 @@ jobs:
             sudo tee "$FAILURE_ROOT/.lite-update/jobs/test/helper.json" >/dev/null <<JSON
           {
             "job_id": "integration-rollback-failed",
-            "current_executable": "$FAILURE_ROOT/komari",
+            "current_executable": "$FAILURE_ROOT/Lite",
             "candidate_executable": "$FAILURE_ROOT/.lite-update/jobs/test/candidate",
             "data_dir": "$FAILURE_ROOT/data",
             "service": "$FAILURE_SERVICE",
             "health_url": "http://127.0.0.1:28777/api/version",
             "expected_version": "$TARGET_VERSION",
             "expected_hash": "$TARGET_HASH",
-            "previous_version": "2.2.2",
-            "previous_hash": "78518cc",
+            "previous_version": "2.2.9",
+            "previous_hash": "base000",
             "update_root": "$FAILURE_ROOT/.lite-update",
             "backup_root": "$FAILURE_ROOT/backup/missing-rollback",
             "health_timeout": 3000000000,
@@ -389,8 +362,6 @@ jobs:
           sleep 5
           [ "$(sudo jq -r .message "$FAILURE_ROOT/.lite-update/last-result.json")" = "$failure_message" ]
 
-          # A helper restarted by an old unit must treat rollback_failed as
-          # terminal, exit zero, and leave both the result and service alone.
           write_failure_config
           schedule_helper rollback-failed lite-self-update-integration-rollback-failed-restart
           sleep 5

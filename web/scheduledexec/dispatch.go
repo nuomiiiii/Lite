@@ -102,6 +102,7 @@ func Dispatch(command string, clientIDs []string, allow func() bool, bind func(t
 	}
 
 	var sent, actuallyQueued, deliveryFailed []string
+	var deferredFlushes []func()
 	scheduleBlocked := false
 	delivered, bindErr := bindThenDeliver(func() error {
 		if bind == nil {
@@ -119,7 +120,10 @@ func Dispatch(command string, clientIDs []string, allow func() bool, bind func(t
 		return true
 	}, func() {
 		for _, uuid := range append(append([]string{}, live...), queued...) {
-			queuedEvent, notified := agent.DispatchV2ExecEvent(uuid, v2.ExecParams{TaskID: taskID, Command: command})
+			queuedEvent, notified, flushExpired := agent.DispatchV2ExecEventDeferred(uuid, v2.ExecParams{TaskID: taskID, Command: command})
+			if flushExpired != nil {
+				deferredFlushes = append(deferredFlushes, flushExpired)
+			}
 			if !queuedEvent {
 				deliveryFailed = append(deliveryFailed, uuid)
 				continue
@@ -131,6 +135,9 @@ func Dispatch(command string, clientIDs []string, allow func() bool, bind func(t
 			actuallyQueued = append(actuallyQueued, uuid)
 		}
 	})
+	for _, flush := range deferredFlushes {
+		flush()
+	}
 	if bindErr != nil {
 		_ = tasks.DeleteTask(taskID)
 		return Outcome{TaskID: taskID, Status: models.ScheduledExecRunFailed, Note: NoteCreateFailed}, bindErr

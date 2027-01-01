@@ -12,8 +12,13 @@ import (
 func TestMCPGetUnauthenticatedReturnsBearerChallenge(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	previous := isMCPEnabled
+	previousRemote := isRemoteMgmtEnabled
 	isMCPEnabled = func() bool { return true }
-	t.Cleanup(func() { isMCPEnabled = previous })
+	isRemoteMgmtEnabled = func() bool { return true }
+	t.Cleanup(func() {
+		isMCPEnabled = previous
+		isRemoteMgmtEnabled = previousRemote
+	})
 
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
@@ -84,8 +89,13 @@ func TestMCPRouteMissingWhenDisabled(t *testing.T) {
 func TestMCPAndOAuthDoNotFallThroughToPublicSite(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	previous := isMCPEnabled
+	previousRemote := isRemoteMgmtEnabled
 	isMCPEnabled = func() bool { return true }
-	t.Cleanup(func() { isMCPEnabled = previous })
+	isRemoteMgmtEnabled = func() bool { return true }
+	t.Cleanup(func() {
+		isMCPEnabled = previous
+		isRemoteMgmtEnabled = previousRemote
+	})
 
 	engine := gin.New()
 	engine.RedirectTrailingSlash = false

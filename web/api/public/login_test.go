@@ -149,7 +149,7 @@ func TestSessionCookieSecureFollowsRequestScheme(t *testing.T) {
 				c.Request.Header.Set("X-Forwarded-Proto", tt.forwarded)
 			}
 
-			setSessionCookie(c, "test-session", sessionCookieMaxAge)
+			setSessionCookie(c, "test-session", sessionCookieMaxAgeSeconds())
 
 			setCookie := strings.Join(w.Header().Values("Set-Cookie"), "\n")
 			if tt.wantSecure {

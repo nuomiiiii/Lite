@@ -10,6 +10,7 @@ import (
 
 	"github.com/nuomiiiii/lite/database/clients"
 	"github.com/nuomiiiii/lite/database/models"
+	"github.com/nuomiiiii/lite/database/trafficledger"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 )
@@ -40,8 +41,23 @@ type dashboardCacheEntry[T any] struct {
 // its bounded metadata map and is never held while database work is running.
 type dashboardModuleCache[T any] struct {
 	mu      sync.Mutex
+	gen     uint64
 	entries map[string]dashboardCacheEntry[T]
 	flight  singleflight.Group
+}
+
+func (cache *dashboardModuleCache[T]) invalidate() {
+	cache.mu.Lock()
+	cache.gen++
+	cache.entries = nil
+	cache.mu.Unlock()
+}
+
+func (cache *dashboardModuleCache[T]) generation() uint64 {
+	cache.mu.Lock()
+	gen := cache.gen
+	cache.mu.Unlock()
+	return gen
 }
 
 func (cache *dashboardModuleCache[T]) get(
@@ -51,14 +67,30 @@ func (cache *dashboardModuleCache[T]) get(
 	ttl time.Duration,
 	load func() (T, error),
 ) (T, error) {
+	return cache.getWithContext(ctx, now, key, ttl, func(context.Context) (T, error) {
+		return load()
+	})
+}
+
+func (cache *dashboardModuleCache[T]) getWithContext(
+	ctx context.Context,
+	now time.Time,
+	key string,
+	ttl time.Duration,
+	load func(context.Context) (T, error),
+) (T, error) {
 	if value, ok := cache.current(now, key, ttl); ok {
 		return value, nil
 	}
 
-	result := cache.flight.DoChan(key, func() (any, error) {
+	gen := cache.generation()
+	flightKey := strconv.FormatUint(gen, 10) + "\x00" + key
+	result := cache.flight.DoChan(flightKey, func() (any, error) {
 		if value, ok := cache.current(now, key, ttl); ok {
 			return value, nil
 		}
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
 		var value T
 		var err error
 		func() {
@@ -67,12 +99,12 @@ func (cache *dashboardModuleCache[T]) get(
 					err = fmt.Errorf("dashboard module panic: %v", recovered)
 				}
 			}()
-			value, err = load()
+			value, err = load(loadCtx)
 		}()
 		if err != nil {
 			return nil, err
 		}
-		cache.store(now, key, value)
+		cache.store(now, key, value, gen)
 		return value, nil
 	})
 
@@ -100,9 +132,12 @@ func (cache *dashboardModuleCache[T]) current(now time.Time, key string, ttl tim
 	return entry.value, true
 }
 
-func (cache *dashboardModuleCache[T]) store(now time.Time, key string, value T) {
+func (cache *dashboardModuleCache[T]) store(now time.Time, key string, value T, expectedGen uint64) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
+	if cache.gen != expectedGen {
+		return
+	}
 	if cache.entries == nil {
 		cache.entries = make(map[string]dashboardCacheEntry[T], dashboardCacheMaxEntries)
 	}
@@ -137,6 +172,16 @@ var (
 	dashboardPacketLossModuleCache dashboardModuleCache[dashboardPacketLossSummary]
 )
 
+func init() {
+	trafficledger.OnCalibrationInvalidated(InvalidateDashboardTrafficCaches)
+}
+
+func InvalidateDashboardTrafficCaches() {
+	dashboardTrafficModuleCache.invalidate()
+	dashboardAlertsModuleCache.invalidate()
+	invalidateDashboardTodayTraffic()
+}
+
 func buildDashboardCached(ctx context.Context, now time.Time, sections dashboardSummarySections, rankingLimit int, cacheTTL time.Duration) (dashboardResponse, error) {
 	result := dashboardResponse{GeneratedAt: now}
 	needsClients := sections&(dashboardSectionServers|dashboardSectionResources|dashboardSectionAlerts) != 0
@@ -159,8 +204,8 @@ func buildDashboardCached(ctx context.Context, now time.Time, sections dashboard
 
 	if sections&dashboardSectionServers != 0 {
 		g.Go(func() error {
-			value, loadErr := dashboardServersModuleCache.get(gctx, now, "servers", cacheTTL,
-				func() (dashboardServerSummary, error) { return buildDashboardServers(clientList), nil })
+			value, loadErr := dashboardServersModuleCache.getWithContext(gctx, now, "servers", cacheTTL,
+				func(context.Context) (dashboardServerSummary, error) { return buildDashboardServers(clientList), nil })
 			if loadErr != nil {
 				return loadErr
 			}
@@ -171,8 +216,8 @@ func buildDashboardCached(ctx context.Context, now time.Time, sections dashboard
 	if sections&dashboardSectionResources != 0 {
 		g.Go(func() error {
 			key := strconv.Itoa(rankingLimit)
-			value, loadErr := dashboardResourcesModuleCache.get(gctx, now, key, cacheTTL,
-				func() (dashboardResourceSummary, error) {
+			value, loadErr := dashboardResourcesModuleCache.getWithContext(gctx, now, key, cacheTTL,
+				func(context.Context) (dashboardResourceSummary, error) {
 					return buildDashboardResources(clientList, rankingLimit), nil
 				})
 			if loadErr != nil {
@@ -184,10 +229,10 @@ func buildDashboardCached(ctx context.Context, now time.Time, sections dashboard
 	}
 	if sections&dashboardSectionStorage != 0 {
 		g.Go(func() error {
-			value, loadErr := dashboardStorageModuleCache.get(gctx, now, "storage", cacheTTL,
-				func() (dashboardStorageModule, error) {
+			value, loadErr := dashboardStorageModuleCache.getWithContext(gctx, now, "storage", cacheTTL,
+				func(loadCtx context.Context) (dashboardStorageModule, error) {
 					main := mainDatabaseStatus()
-					monitoring := monitoringDatabaseStatus(gctx)
+					monitoring := monitoringDatabaseStatus(loadCtx)
 					legacySize := int64(0)
 					if main.Size != nil {
 						legacySize = *main.Size
@@ -197,7 +242,7 @@ func buildDashboardCached(ctx context.Context, now time.Time, sections dashboard
 							Type: main.Driver, Size: legacySize, Main: main, Monitoring: monitoring,
 							LocalTotal: localDatabaseTotal(main, monitoring),
 						},
-						storage: buildDashboardStorage(gctx, main, monitoring),
+						storage: buildDashboardStorage(loadCtx, main, monitoring),
 					}, nil
 				})
 			if loadErr != nil {
@@ -209,8 +254,8 @@ func buildDashboardCached(ctx context.Context, now time.Time, sections dashboard
 	}
 	if sections&dashboardSectionReturnRoute != 0 {
 		g.Go(func() error {
-			value, loadErr := dashboardRouteModuleCache.get(gctx, now, "return_route", cacheTTL,
-				func() (dashboardReturnRouteSummary, error) { return buildDashboardReturnRoute(), nil })
+			value, loadErr := dashboardRouteModuleCache.getWithContext(gctx, now, "return_route", cacheTTL,
+				func(context.Context) (dashboardReturnRouteSummary, error) { return buildDashboardReturnRoute(), nil })
 			if loadErr != nil {
 				return loadErr
 			}
@@ -221,8 +266,8 @@ func buildDashboardCached(ctx context.Context, now time.Time, sections dashboard
 	if sections&dashboardSectionAlerts != 0 {
 		g.Go(func() error {
 			loc := dashboardClock()
-			value, loadErr := dashboardAlertsModuleCache.get(gctx, now, "alerts|"+loc.String(), cacheTTL,
-				func() (dashboardAlertSummaries, error) { return buildDashboardAlerts(clientList, now, loc), nil })
+			value, loadErr := dashboardAlertsModuleCache.getWithContext(gctx, now, "alerts|"+loc.String(), cacheTTL,
+				func(context.Context) (dashboardAlertSummaries, error) { return buildDashboardAlerts(clientList, now, loc), nil })
 			if loadErr != nil {
 				return loadErr
 			}
@@ -258,6 +303,7 @@ func buildDashboardChartsCached(ctx context.Context, now time.Time, sections das
 	if sections == 0 {
 		return result
 	}
+	clientGen := clients.CacheGeneration()
 	clientList, err := clients.GetAllClientBasicInfo()
 	if err != nil {
 		message := fmt.Sprintf("list dashboard clients: %v", err)
@@ -289,9 +335,9 @@ func buildDashboardChartsCached(ctx context.Context, now time.Time, sections das
 	if sections&dashboardChartTraffic != 0 {
 		g.Go(func() error {
 			loc := dashboardClock()
-			value, loadErr := dashboardTrafficModuleCache.get(gctx, now, loc.String()+"|"+key, cacheTTL,
-				func() (dashboardTrafficSummary, error) {
-					return loadDashboardTraffic(gctx, clientList, now, rankingLimit, loc)
+			value, loadErr := dashboardTrafficModuleCache.getWithContext(gctx, now, loc.String()+"|"+key, cacheTTL,
+				func(loadCtx context.Context) (dashboardTrafficSummary, error) {
+					return loadDashboardTraffic(loadCtx, clientList, clientGen, now, rankingLimit, loc)
 				})
 			if loadErr != nil {
 				traffic = dashboardTrafficSummary{Error: loadErr.Error()}
@@ -303,9 +349,9 @@ func buildDashboardChartsCached(ctx context.Context, now time.Time, sections das
 	}
 	if sections&dashboardChartLatency != 0 {
 		g.Go(func() error {
-			value, loadErr := dashboardLatencyModuleCache.get(gctx, now, key, cacheTTL,
-				func() (dashboardLatencySummary, error) {
-					return loadDashboardLatency(gctx, clientList, pingTasks, now, rankingLimit)
+			value, loadErr := dashboardLatencyModuleCache.getWithContext(gctx, now, key, cacheTTL,
+				func(loadCtx context.Context) (dashboardLatencySummary, error) {
+					return loadDashboardLatency(loadCtx, clientList, pingTasks, now, rankingLimit)
 				})
 			if loadErr != nil {
 				latency.Error = loadErr.Error()
@@ -321,9 +367,9 @@ func buildDashboardChartsCached(ctx context.Context, now time.Time, sections das
 				jitterError = pingErr.Error()
 				return nil
 			}
-			value, loadErr := dashboardJitterModuleCache.get(gctx, now, key, cacheTTL,
-				func() ([]dashboardLatencyJitterRankItem, error) {
-					return loadDashboardLatencyJitter(gctx, clientList, pingTasks, now, rankingLimit)
+			value, loadErr := dashboardJitterModuleCache.getWithContext(gctx, now, key, cacheTTL,
+				func(loadCtx context.Context) ([]dashboardLatencyJitterRankItem, error) {
+					return loadDashboardLatencyJitter(loadCtx, clientList, pingTasks, now, rankingLimit)
 				})
 			if loadErr != nil {
 				jitterError = loadErr.Error()
@@ -339,9 +385,9 @@ func buildDashboardChartsCached(ctx context.Context, now time.Time, sections das
 				packetLoss = dashboardPacketLossSummary{Error: pingErr.Error()}
 				return nil
 			}
-			value, loadErr := dashboardPacketLossModuleCache.get(gctx, now, key, cacheTTL,
-				func() (dashboardPacketLossSummary, error) {
-					return loadDashboardPacketLoss(gctx, clientList, pingTasks, now, rankingLimit)
+			value, loadErr := dashboardPacketLossModuleCache.getWithContext(gctx, now, key, cacheTTL,
+				func(loadCtx context.Context) (dashboardPacketLossSummary, error) {
+					return loadDashboardPacketLoss(loadCtx, clientList, pingTasks, now, rankingLimit)
 				})
 			if loadErr != nil {
 				packetLoss = dashboardPacketLossSummary{Error: loadErr.Error()}

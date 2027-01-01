@@ -60,14 +60,14 @@ func createTaskResults(db *gorm.DB, taskResults []models.TaskResult) error {
 }
 func GetTaskByTaskId(taskId string) (*models.Task, error) {
 	var task models.Task
-	if err := dbcore.GetDBInstance().Where("task_id = ?", taskId).First(&task).Error; err != nil {
+	if err := dbcore.GetReadDBInstance().Where("task_id = ?", taskId).First(&task).Error; err != nil {
 		return nil, err
 	}
 	return &task, nil
 }
 func GetTasksByClientId(clientId string) ([]models.Task, error) {
 	var tasks []models.Task
-	if err := dbcore.GetDBInstance().Where("clients LIKE ?", "%"+clientId+"%").Find(&tasks).Error; err != nil {
+	if err := dbcore.GetReadDBInstance().Where("clients LIKE ?", "%"+clientId+"%").Find(&tasks).Error; err != nil {
 		return nil, err
 	}
 	return tasks, nil
@@ -75,7 +75,7 @@ func GetTasksByClientId(clientId string) ([]models.Task, error) {
 
 func GetSpecificTaskResult(taskId, clientId string) (*models.TaskResult, error) {
 	var result models.TaskResult
-	if err := dbcore.GetDBInstance().Where("task_id = ? AND client = ?", taskId, clientId).First(&result).Error; err != nil {
+	if err := dbcore.GetReadDBInstance().Where("task_id = ? AND client = ?", taskId, clientId).First(&result).Error; err != nil {
 		return nil, err
 	}
 	return &result, nil
@@ -83,10 +83,32 @@ func GetSpecificTaskResult(taskId, clientId string) (*models.TaskResult, error) 
 
 func GetAllTasks() ([]models.Task, error) {
 	var tasks []models.Task
-	if err := dbcore.GetDBInstance().Find(&tasks).Error; err != nil {
+	if err := dbcore.GetReadDBInstance().Find(&tasks).Error; err != nil {
 		return nil, err
 	}
 	return tasks, nil
+}
+
+func GetTaskResultsByTaskIDs(taskIDs []string) (map[string][]models.TaskResult, error) {
+	out := make(map[string][]models.TaskResult, len(taskIDs))
+	if len(taskIDs) == 0 {
+		return out, nil
+	}
+	db := dbcore.GetReadDBInstance()
+	for i := 0; i < len(taskIDs); i += taskWriteChunkSize {
+		end := i + taskWriteChunkSize
+		if end > len(taskIDs) {
+			end = len(taskIDs)
+		}
+		var rows []models.TaskResult
+		if err := db.Where("task_id IN ?", taskIDs[i:end]).Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			out[row.TaskId] = append(out[row.TaskId], row)
+		}
+	}
+	return out, nil
 }
 
 func GetTaskResultsByTaskId(taskId string) ([]models.TaskResult, error) {

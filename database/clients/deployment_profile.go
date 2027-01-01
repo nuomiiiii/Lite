@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nuomiiiii/lite/database/billing"
 	"github.com/nuomiiiii/lite/database/dbcore"
 	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/pkg/trafficreset"
@@ -152,23 +153,40 @@ func trafficResetClientUpdates(profile DeploymentProfile) map[string]any {
 }
 
 func GetDeploymentProfileWithDelivery(clientUUID string) (DeploymentProfile, bool, DeploymentDeliveryState, error) {
-	return getDeploymentProfileWithDelivery(dbcore.GetDBInstance(), clientUUID)
+	return getDeploymentProfileWithDelivery(dbcore.GetReadDBInstance(), clientUUID)
 }
 
 func getDeploymentProfileWithDelivery(db *gorm.DB, clientUUID string) (DeploymentProfile, bool, DeploymentDeliveryState, error) {
-	profile, saved, err := getDeploymentProfile(db, clientUUID)
-	if err != nil || !saved {
-		return profile, saved, DeploymentDeliveryState{}, err
-	}
-	var stored models.ClientDeploymentProfile
-	if err := db.First(&stored, "client = ?", clientUUID).Error; err != nil {
+	var client models.Client
+	if err := db.Select("uuid", "traffic_reset_day", "traffic_reset_time", "traffic_reset_timezone").First(&client, "uuid = ?", clientUUID).Error; err != nil {
 		return DeploymentProfile{}, false, DeploymentDeliveryState{}, err
 	}
+	return getDeploymentProfileWithDeliveryForClient(db, client)
+}
+
+func getDeploymentProfileWithDeliveryForClient(db *gorm.DB, client models.Client) (DeploymentProfile, bool, DeploymentDeliveryState, error) {
+	profile := defaultDeploymentProfile(client)
+	var stored models.ClientDeploymentProfile
+	if err := db.First(&stored, "client = ?", client.UUID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return profile, false, DeploymentDeliveryState{}, nil
+		}
+		return DeploymentProfile{}, false, DeploymentDeliveryState{}, err
+	}
+	if err := json.Unmarshal([]byte(stored.Config), &profile); err != nil {
+		return DeploymentProfile{}, false, DeploymentDeliveryState{}, fmt.Errorf("decode deployment profile: %w", err)
+	}
+	if err := normalizeDeploymentProfile(&profile); err != nil {
+		return DeploymentProfile{}, false, DeploymentDeliveryState{}, fmt.Errorf("validate stored deployment profile: %w", err)
+	}
+	// The billing editor can also change this value, so the client column is
+	// authoritative for monthly rotation.
+	overlayTrafficResetFromClient(&profile, client)
 	return profile, true, deploymentDeliveryState(stored), nil
 }
 
 func RuntimeConfigForAgent(clientUUID string) (*v2.ConfigParams, error) {
-	return runtimeConfigForAgent(dbcore.GetDBInstance(), clientUUID)
+	return runtimeConfigForAgent(dbcore.GetReadDBInstance(), clientUUID)
 }
 
 func runtimeConfigForAgent(db *gorm.DB, clientUUID string) (*v2.ConfigParams, error) {
@@ -177,7 +195,7 @@ func runtimeConfigForAgent(db *gorm.DB, clientUUID string) (*v2.ConfigParams, er
 		First(&clientInfo, "uuid = ?", clientUUID).Error; err != nil {
 		return nil, err
 	}
-	profile, saved, deliveryState, err := getDeploymentProfileWithDelivery(db, clientUUID)
+	profile, saved, deliveryState, err := getDeploymentProfileWithDeliveryForClient(db, clientInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -296,6 +314,7 @@ func getDeploymentProfile(db *gorm.DB, clientUUID string) (DeploymentProfile, bo
 func SaveDeploymentProfileForDispatch(clientUUID string, profile DeploymentProfile) (DeploymentProfile, DeploymentDeliveryState, bool, error) {
 	saved, state, changed, err := saveDeploymentProfileForDispatch(dbcore.GetDBInstance(), clientUUID, profile)
 	if err == nil {
+		billing.InvalidateCache()
 		invalidateClientListCache()
 	}
 	return saved, state, changed, err
@@ -778,6 +797,7 @@ func adoptDeploymentRuntimeConfig(db *gorm.DB, clientUUID, platform string, conf
 		return nil
 	})
 	if err == nil && changed {
+		billing.InvalidateCache()
 		invalidateClientListCache()
 	}
 	return adopted, err

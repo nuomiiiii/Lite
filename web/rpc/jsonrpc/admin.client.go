@@ -2,6 +2,7 @@ package jsonrpc
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -140,6 +141,9 @@ func adminEditClient(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Js
 	}
 	dispatch, err := clients.SaveClientForDispatch(update)
 	if err != nil {
+		if errors.Is(err, clients.ErrFieldNotEditable) {
+			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
+		}
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	_, dayChanged := update["traffic_reset_day"]

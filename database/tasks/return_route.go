@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nuomiiiii/lite/database/alertsilence"
 	"github.com/nuomiiiii/lite/database/dbcore"
@@ -487,7 +488,7 @@ func DeleteReturnRouteTasks(ids []uint) error {
 }
 
 func GetReturnRouteOverview() (ReturnRouteOverview, error) {
-	db := dbcore.GetDBInstance()
+	db := dbcore.GetReadDBInstance()
 	result := ReturnRouteOverview{Tasks: []models.ReturnRouteTask{}, Statuses: []models.ReturnRouteStatus{}, Events: []models.ReturnRouteEvent{}}
 	if err := db.Preload("ClientInfo").Order("id ASC").Find(&result.Tasks).Error; err != nil {
 		return result, err
@@ -502,37 +503,40 @@ func GetReturnRouteOverview() (ReturnRouteOverview, error) {
 }
 
 func GetReturnRouteSummary() (ReturnRouteSummary, error) {
-	return getReturnRouteSummary(dbcore.GetDBInstance(), time.Now().UTC())
+	return getReturnRouteSummary(dbcore.GetReadDBInstance(), time.Now().UTC())
 }
 
 func getReturnRouteSummary(db *gorm.DB, now time.Time) (ReturnRouteSummary, error) {
 	var result ReturnRouteSummary
-	if err := db.Model(&models.ReturnRouteTask{}).Count(&result.Tasks).Error; err != nil {
+	var counts struct {
+		Tasks    int64
+		Active   int64
+		Healthy  int64
+		Switched int64
+		Abnormal int64
+	}
+	if err := db.Table("return_route_tasks AS t").
+		Select(
+			`COUNT(*) AS tasks,
+			 COALESCE(SUM(CASE WHEN t.enabled = ? THEN 1 ELSE 0 END), 0) AS active,
+			 COALESCE(SUM(CASE WHEN t.enabled = ? AND s.state = ? AND (s.last_error IS NULL OR s.last_error = ?) AND NOT (t.mainland_reachability_enabled = ? AND COALESCE(r.display, '') = ?) THEN 1 ELSE 0 END), 0) AS healthy,
+			 COALESCE(SUM(CASE WHEN t.enabled = ? AND s.state = ? AND (s.last_error IS NULL OR s.last_error = ?) THEN 1 ELSE 0 END), 0) AS switched,
+			 COALESCE(SUM(CASE WHEN t.enabled = ? AND (s.state = ? OR (s.last_error IS NOT NULL AND s.last_error <> ?)) THEN 1 ELSE 0 END), 0) AS abnormal`,
+			true,
+			true, "healthy", "", true, mainlandDisplaySuspectedBlocked,
+			true, "switched", "",
+			true, "unknown", "",
+		).
+		Joins("LEFT JOIN return_route_statuses AS s ON s.task_id = t.id").
+		Joins("LEFT JOIN return_route_reachability_statuses AS r ON r.client = t.client AND r.ip_version = t.ip_version").
+		Scan(&counts).Error; err != nil {
 		return result, err
 	}
-	if err := db.Model(&models.ReturnRouteTask{}).Where("enabled = ?", true).Count(&result.Active).Error; err != nil {
-		return result, err
-	}
-	activeTasks := db.Model(&models.ReturnRouteTask{}).Select("id").Where("enabled = ?", true)
-	healthyQuery := db.Model(&models.ReturnRouteStatus{}).Where("task_id IN (?) AND state = ? AND (last_error IS NULL OR last_error = ?)", activeTasks, "healthy", "")
-	blockedIDs, err := blockedMainlandTaskIDs(db)
-	if err != nil {
-		return result, err
-	}
-	if len(blockedIDs) > 0 {
-		healthyQuery = healthyQuery.Where("task_id NOT IN ?", blockedIDs)
-	}
-	if err := healthyQuery.Count(&result.Healthy).Error; err != nil {
-		return result, err
-	}
-	activeTasks = db.Model(&models.ReturnRouteTask{}).Select("id").Where("enabled = ?", true)
-	if err := db.Model(&models.ReturnRouteStatus{}).Where("task_id IN (?) AND state = ? AND (last_error IS NULL OR last_error = ?)", activeTasks, "switched", "").Count(&result.Switched).Error; err != nil {
-		return result, err
-	}
-	activeTasks = db.Model(&models.ReturnRouteTask{}).Select("id").Where("enabled = ?", true)
-	if err := db.Model(&models.ReturnRouteStatus{}).Where("task_id IN (?) AND (state = ? OR (last_error IS NOT NULL AND last_error <> ?))", activeTasks, "unknown", "").Count(&result.Abnormal).Error; err != nil {
-		return result, err
-	}
+	result.Tasks = counts.Tasks
+	result.Active = counts.Active
+	result.Healthy = counts.Healthy
+	result.Switched = counts.Switched
+	result.Abnormal = counts.Abnormal
 	if err := db.Model(&models.ReturnRouteReachabilityStatus{}).
 		Where("display = ?", mainlandDisplaySuspectedBlocked).
 		Count(&result.SuspectedBlocked).Error; err != nil {
@@ -545,7 +549,7 @@ func getReturnRouteSummary(db *gorm.DB, now time.Time) (ReturnRouteSummary, erro
 }
 
 func QueryReturnRouteTasks(params ReturnRouteTaskQuery) (ReturnRouteTaskPage, error) {
-	return queryReturnRouteTasks(dbcore.GetDBInstance(), params)
+	return queryReturnRouteTasks(dbcore.GetReadDBInstance(), params)
 }
 
 func queryReturnRouteTasks(db *gorm.DB, params ReturnRouteTaskQuery) (ReturnRouteTaskPage, error) {
@@ -699,7 +703,7 @@ func filterReturnRouteTasks(query *gorm.DB, params ReturnRouteTaskQuery, db *gor
 }
 
 func QueryReturnRouteEvents(params ReturnRouteEventQuery) (ReturnRouteEventPage, error) {
-	return queryReturnRouteEvents(dbcore.GetDBInstance(), params)
+	return queryReturnRouteEvents(dbcore.GetReadDBInstance(), params)
 }
 
 func queryReturnRouteEvents(db *gorm.DB, params ReturnRouteEventQuery) (ReturnRouteEventPage, error) {
@@ -869,7 +873,7 @@ func isReturnRouteLine(value string) bool {
 
 func GetEnabledReturnRouteTasks() ([]models.ReturnRouteTask, error) {
 	var list []models.ReturnRouteTask
-	err := dbcore.GetDBInstance().Where("enabled = ?", true).Find(&list).Error
+	err := dbcore.GetReadDBInstance().Where("enabled = ?", true).Find(&list).Error
 	return list, err
 }
 
@@ -887,14 +891,19 @@ func SaveReturnRouteResult(client string, result v2.RouteResultParams) error {
 	if now.IsZero() || now.After(time.Now().UTC().Add(time.Minute)) {
 		now = time.Now().UTC()
 	}
+	const maxReturnRouteHops = 64
+	const maxReturnRouteErrorBytes = 1024
+	if len(result.Hops) > maxReturnRouteHops {
+		result.Hops = result.Hops[:maxReturnRouteHops]
+	}
 	routePath := make(models.StringArray, 0, len(result.Hops))
 	publicIPs := make([]string, 0, len(result.Hops))
 	for _, hop := range result.Hops {
-		if hop.Timeout || strings.TrimSpace(hop.IP) == "" {
+		ip := strings.TrimSpace(hop.IP)
+		if hop.Timeout || ip == "" || len(ip) > 64 || net.ParseIP(ip) == nil {
 			routePath = append(routePath, fmt.Sprintf("%d *", hop.TTL))
 			continue
 		}
-		ip := strings.TrimSpace(hop.IP)
 		routePath = append(routePath, fmt.Sprintf("%d %s %.1fms", hop.TTL, ip, hop.LatencyMS))
 		if isPublicReturnRouteIP(ip) {
 			publicIPs = append(publicIPs, ip)
@@ -914,7 +923,7 @@ func SaveReturnRouteResult(client string, result v2.RouteResultParams) error {
 	hops := make([]returnRouteSignature, 0, len(result.Hops))
 	for _, hop := range result.Hops {
 		ip := strings.TrimSpace(hop.IP)
-		if hop.Timeout || ip == "" {
+		if hop.Timeout || ip == "" || len(ip) > 64 || net.ParseIP(ip) == nil {
 			hops = append(hops, returnRouteSignature{hidden: true})
 			continue
 		}
@@ -923,7 +932,7 @@ func SaveReturnRouteResult(client string, result v2.RouteResultParams) error {
 		}
 	}
 	line, confidence := classifyReturnRouteSignaturesWithRules(hops, rules)
-	agentError := strings.TrimSpace(result.Error)
+	agentError := truncateUTF8Bytes(strings.TrimSpace(result.Error), maxReturnRouteErrorBytes)
 	probeError := agentError
 	if probeError == "" && len(publicIPs) == 0 {
 		probeError = "no route hops were returned"
@@ -1444,4 +1453,22 @@ func ReloadReturnRouteSchedule() error {
 		return err
 	}
 	return utils.ReloadReturnRouteSchedule(list)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := 0
+	for end < len(s) {
+		_, size := utf8.DecodeRuneInString(s[end:])
+		if end+size > maxBytes {
+			break
+		}
+		end += size
+	}
+	return s[:end]
 }

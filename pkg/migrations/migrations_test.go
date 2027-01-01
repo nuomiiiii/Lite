@@ -1,7 +1,6 @@
 package migrations
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -68,57 +67,6 @@ func TestMigrateTrafficResetDayFromTags(t *testing.T) {
 	}
 }
 
-func TestHasLegacyConfigTable(t *testing.T) {
-	t.Run("config item table", func(t *testing.T) {
-		db := openTestDB(t, "migrations_config_item")
-		if err := db.AutoMigrate(&appconfig.ConfigItem{}); err != nil {
-			t.Fatalf("migrate config item table: %v", err)
-		}
-		if hasLegacyConfigTable(db) {
-			t.Fatal("config item table was detected as legacy config table")
-		}
-	})
-
-	t.Run("legacy config table", func(t *testing.T) {
-		db := openTestDB(t, "migrations_legacy_config")
-		if err := db.AutoMigrate(&legacyModelConfig{}); err != nil {
-			t.Fatalf("migrate legacy config table: %v", err)
-		}
-		if !hasLegacyConfigTable(db) {
-			t.Fatal("legacy config table was not detected")
-		}
-	})
-}
-
-func TestRunSkipsLegacyConfigMigrationForCurrentConfigItemTable(t *testing.T) {
-	db := openTestDB(t, "migrations_config_item_run")
-	if err := db.AutoMigrate(&appconfig.ConfigItem{}); err != nil {
-		t.Fatalf("migrate config item table: %v", err)
-	}
-	if err := db.Create(&appconfig.ConfigItem{Key: "o_auth_provider", Value: `"github"`}).Error; err != nil {
-		t.Fatalf("seed config item: %v", err)
-	}
-
-	if err := Run(Context{DB: db}); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
-
-	if db.Migrator().HasColumn(&legacyModelConfig{}, "id") {
-		t.Fatal("config item table was changed into the legacy config shape")
-	}
-	if db.Migrator().HasTable(&models.OidcProvider{}) {
-		t.Fatal("legacy OIDC migration ran against the config item table")
-	}
-
-	var item appconfig.ConfigItem
-	if err := db.First(&item, "key = ?", "o_auth_provider").Error; err != nil {
-		t.Fatalf("config item was not preserved: %v", err)
-	}
-	if item.Value != `"github"` {
-		t.Fatalf("unexpected config value: %s", item.Value)
-	}
-}
-
 func TestRunRemovesDeprecatedMetricRetentionConfig(t *testing.T) {
 	db := openTestDB(t, "migrations_remove_metric_retention")
 	if err := db.AutoMigrate(&appconfig.ConfigItem{}); err != nil {
@@ -149,7 +97,7 @@ func TestRunRemovesCompatibilityConfig(t *testing.T) {
 			t.Fatalf("seed removed config %q: %v", key, err)
 		}
 	}
-	if err := db.Create(&appconfig.ConfigItem{Key: "sitename", Value: `"Komari"`}).Error; err != nil {
+	if err := db.Create(&appconfig.ConfigItem{Key: "sitename", Value: `"Lite"`}).Error; err != nil {
 		t.Fatalf("seed retained config: %v", err)
 	}
 
@@ -172,8 +120,8 @@ func TestRunRemovesCompatibilityConfig(t *testing.T) {
 	}
 }
 
-func TestRunPreservesVersion120RuntimeShape(t *testing.T) {
-	db := openTestDB(t, "migrations_v120_runtime_shape")
+func TestRunPreservesCurrentRuntimeShape(t *testing.T) {
+	db := openTestDB(t, "migrations_runtime_shape")
 	if err := db.AutoMigrate(
 		&appconfig.ConfigItem{},
 		&models.OidcProvider{},
@@ -181,7 +129,7 @@ func TestRunPreservesVersion120RuntimeShape(t *testing.T) {
 		&models.Client{},
 		&models.PingTask{},
 	); err != nil {
-		t.Fatalf("migrate 1.2.0 runtime shape: %v", err)
+		t.Fatalf("migrate runtime shape: %v", err)
 	}
 	now := time.Now().UTC()
 	if err := db.Create(&models.Client{UUID: "client-a", Token: "token-a", CreatedAt: now, UpdatedAt: now}).Error; err != nil {
@@ -209,10 +157,6 @@ func TestRunPreservesVersion120RuntimeShape(t *testing.T) {
 
 	if err := Run(Context{DB: db}); err != nil {
 		t.Fatalf("run migrations: %v", err)
-	}
-
-	if db.Migrator().HasColumn(&legacyModelConfig{}, "sitename") {
-		t.Fatal("current config item table was treated as legacy wide config")
 	}
 
 	var configItem appconfig.ConfigItem
@@ -245,106 +189,6 @@ func TestRunPreservesVersion120RuntimeShape(t *testing.T) {
 	}
 	if len(task.Clients) != 1 || task.Clients[0] != "client-a" {
 		t.Fatalf("explicit ping task clients were changed: %v", task.Clients)
-	}
-}
-
-func TestRunMigratesLegacyConfigTableToConfigItems(t *testing.T) {
-	db := openTestDB(t, "migrations_legacy_config_to_items")
-	if err := db.AutoMigrate(&legacyModelConfig{}); err != nil {
-		t.Fatalf("migrate legacy config table: %v", err)
-	}
-	legacy := legacyModelConfig{
-		Sitename:                   "Old Lite",
-		Description:                "legacy description",
-		Theme:                      "classic",
-		GeoIpEnabled:               true,
-		GeoIpProvider:              "ip-api",
-		OAuthProvider:              "github",
-		NotificationMethod:         "none",
-		TrafficLimitPercentage:     66.5,
-		ExpireNotificationLeadDays: 3,
-	}
-	if err := db.Create(&legacy).Error; err != nil {
-		t.Fatalf("seed legacy config: %v", err)
-	}
-
-	if err := Run(Context{DB: db}); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
-
-	if db.Migrator().HasColumn(&legacyModelConfig{}, "sitename") {
-		t.Fatal("legacy config columns were not removed")
-	}
-
-	var sitename appconfig.ConfigItem
-	if err := db.First(&sitename, "key = ?", appconfig.SitenameKey).Error; err != nil {
-		t.Fatalf("find migrated sitename: %v", err)
-	}
-	if sitename.Value != `"Old Lite"` {
-		t.Fatalf("unexpected sitename value: %s", sitename.Value)
-	}
-
-	var corsOriginCheck appconfig.ConfigItem
-	if err := db.First(&corsOriginCheck, "key = ?", appconfig.CorsOriginCheckEnabledKey).Error; err == nil {
-		t.Fatalf("unexpected migrated cors_origin_check_enabled value: %s", corsOriginCheck.Value)
-	}
-}
-
-func TestRunExpandsLegacyPingAllClientsTasks(t *testing.T) {
-	db := openTestDB(t, "migrations_ping_all_clients")
-	if err := db.AutoMigrate(&models.Client{}); err != nil {
-		t.Fatalf("migrate clients: %v", err)
-	}
-	if err := db.Exec(`
-		CREATE TABLE ping_tasks (
-			id integer primary key autoincrement,
-			weight integer not null default 0,
-			name varchar(255) not null,
-			all_clients boolean not null default false,
-			type varchar(12) not null default 'icmp',
-			target varchar(255) not null,
-			interval integer not null default 60
-		)
-	`).Error; err != nil {
-		t.Fatalf("create legacy ping_tasks: %v", err)
-	}
-	now := time.Now().UTC()
-	clients := []models.Client{
-		{UUID: "client-a", Token: "token-a", CreatedAt: now, UpdatedAt: now},
-		{UUID: "client-b", Token: "token-b", CreatedAt: now, UpdatedAt: now},
-	}
-	if err := db.Create(&clients).Error; err != nil {
-		t.Fatalf("seed clients: %v", err)
-	}
-	if err := db.Exec("INSERT INTO ping_tasks (name, all_clients, type, target, interval) VALUES (?, ?, ?, ?, ?)", "legacy task", true, "icmp", "example.com", 60).Error; err != nil {
-		t.Fatalf("seed legacy ping task: %v", err)
-	}
-
-	if err := Run(Context{DB: db}); err != nil {
-		t.Fatalf("run migrations: %v", err)
-	}
-
-	var task models.PingTask
-	if err := db.First(&task).Error; err != nil {
-		t.Fatalf("find migrated ping task: %v", err)
-	}
-	if len(task.Clients) != 2 {
-		t.Fatalf("expected two migrated clients, got %v", task.Clients)
-	}
-	got := map[string]bool{}
-	for _, uuid := range task.Clients {
-		got[uuid] = true
-	}
-	if !got["client-a"] || !got["client-b"] {
-		t.Fatalf("unexpected migrated clients: %v", task.Clients)
-	}
-
-	raw, err := json.Marshal(task.Clients)
-	if err != nil {
-		t.Fatalf("marshal migrated clients: %v", err)
-	}
-	if string(raw) != `["client-a","client-b"]` {
-		t.Fatalf("unexpected clients json: %s", raw)
 	}
 }
 
@@ -567,49 +411,5 @@ func TestUpgradeFromLite223KeepsBeijingCycleAndCalibration(t *testing.T) {
 	}
 	if adjustment.Cycle != "2026-09-15" {
 		t.Fatalf("2.2.3 calibration cycle = %q", adjustment.Cycle)
-	}
-}
-
-type upstreamClient struct {
-	UUID  string `gorm:"type:varchar(36);primaryKey"`
-	Token string `gorm:"type:varchar(255);unique;not null"`
-	Tags  string `gorm:"type:text"`
-}
-
-func (upstreamClient) TableName() string { return "clients" }
-
-func TestUpgradeFromUpstreamAdoptsTagResetDayWithoutRemappingCycle(t *testing.T) {
-	db := openTestDB(t, "migrations_upstream_cycle")
-	if err := db.AutoMigrate(&upstreamClient{}); err != nil {
-		t.Fatalf("create upstream client table: %v", err)
-	}
-	if err := db.Create(&upstreamClient{
-		UUID: "upstream-node", Token: "token-upstream", Tags: "Premium<blue>;<TRD:26>",
-	}).Error; err != nil {
-		t.Fatalf("seed upstream client: %v", err)
-	}
-	if err := db.AutoMigrate(&models.Client{}); err != nil {
-		t.Fatalf("upgrade client table: %v", err)
-	}
-	if err := MigrateTrafficResetDayFromTags(db); err != nil {
-		t.Fatalf("adopt upstream reset day: %v", err)
-	}
-	now := time.Date(2026, 9, 20, 0, 0, 0, 0, time.UTC)
-	if err := MigrateLegacyCustomTrafficCycleKeys(db, now); err != nil {
-		t.Fatalf("migrate after upstream upgrade: %v", err)
-	}
-
-	var client models.Client
-	if err := db.First(&client, "uuid = ?", "upstream-node").Error; err != nil {
-		t.Fatalf("load upgraded upstream client: %v", err)
-	}
-	if client.TrafficResetDay == nil || *client.TrafficResetDay != 26 {
-		t.Fatalf("upstream reset day = %v, want 26", client.TrafficResetDay)
-	}
-	if client.TrafficResetCycle != "" {
-		t.Fatalf("upstream cycle should stay empty, got %q", client.TrafficResetCycle)
-	}
-	if client.TrafficResetAllowance != 0 {
-		t.Fatalf("upstream allowance = %d, want 0", client.TrafficResetAllowance)
 	}
 }

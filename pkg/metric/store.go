@@ -3,9 +3,13 @@ package metric
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,10 +17,143 @@ import (
 	"sync"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
-	_ "github.com/jackc/pgx/v5/stdlib"
-	_ "github.com/mattn/go-sqlite3"
+	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	sqlite3 "github.com/mattn/go-sqlite3"
 )
+
+const (
+	mysqlSafeDialTCP  = "lite_safe_tcp"
+	mysqlSafeDialTCP4 = "lite_safe_tcp4"
+	mysqlSafeDialTCP6 = "lite_safe_tcp6"
+)
+
+var (
+	registerSafeMySQLDialOnce sync.Once
+	lookupMetricIPAddrs       = net.DefaultResolver.LookupIPAddr
+)
+
+func ensureSafeMySQLDialRegistered() {
+	registerSafeMySQLDialOnce.Do(func() {
+		mysql.RegisterDialContext(mysqlSafeDialTCP, func(ctx context.Context, addr string) (net.Conn, error) {
+			return safeMetricDialContext(ctx, "tcp", addr)
+		})
+		mysql.RegisterDialContext(mysqlSafeDialTCP4, func(ctx context.Context, addr string) (net.Conn, error) {
+			return safeMetricDialContext(ctx, "tcp4", addr)
+		})
+		mysql.RegisterDialContext(mysqlSafeDialTCP6, func(ctx context.Context, addr string) (net.Conn, error) {
+			return safeMetricDialContext(ctx, "tcp6", addr)
+		})
+	})
+}
+
+func rewriteMySQLDSNForSafeDial(sanitizedDSN string) (string, error) {
+	parsed, err := mysql.ParseDSN(sanitizedDSN)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid mysql dsn: %v", ErrInvalidArgument, err)
+	}
+	switch strings.ToLower(strings.TrimSpace(parsed.Net)) {
+	case "", "tcp":
+		parsed.Net = mysqlSafeDialTCP
+	case "tcp4":
+		parsed.Net = mysqlSafeDialTCP4
+	case "tcp6":
+		parsed.Net = mysqlSafeDialTCP6
+	default:
+		return "", fmt.Errorf("%w: mysql network %q is not permitted; only tcp is allowed", ErrInvalidArgument, parsed.Net)
+	}
+	if strings.TrimSpace(parsed.Addr) == "" {
+		parsed.Addr = "127.0.0.1:3306"
+	}
+	return parsed.FormatDSN(), nil
+}
+
+func safeMetricLookupHost(ctx context.Context, host string) ([]string, error) {
+	if err := validateRemoteMetricHost(host); err != nil {
+		return nil, err
+	}
+	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		if isBlockedMetricIP(addr) {
+			return nil, fmt.Errorf("%w: link-local or cloud metadata IP %q is not permitted", ErrInvalidArgument, host)
+		}
+		return []string{addr.WithZone("").Unmap().String()}, nil
+	}
+	ipAddrs, err := lookupMetricIPAddrs(ctx, trimmed)
+	if err != nil {
+		return nil, err
+	}
+	if len(ipAddrs) == 0 {
+		return nil, fmt.Errorf("metric: no IP addresses resolved for host %q", host)
+	}
+	out := make([]string, 0, len(ipAddrs))
+	for _, ipAddr := range ipAddrs {
+		addr, ok := netip.AddrFromSlice(ipAddr.IP)
+		if !ok {
+			return nil, fmt.Errorf("%w: invalid resolved IP %q for host %q", ErrInvalidArgument, ipAddr.IP.String(), host)
+		}
+		if ipAddr.Zone != "" {
+			addr = addr.WithZone(ipAddr.Zone)
+		}
+		if isBlockedMetricIP(addr) {
+			return nil, fmt.Errorf("%w: host %q resolved to forbidden link-local or cloud metadata IP %s", ErrInvalidArgument, host, addr)
+		}
+		out = append(out, addr.WithZone("").Unmap().String())
+	}
+	return out, nil
+}
+
+func makeSafeMetricDialFunc(timeout time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return safeMetricDialContextWithTimeout(ctx, network, addr, timeout)
+	}
+}
+
+func safeMetricDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return safeMetricDialContextWithTimeout(ctx, network, addr, 0)
+}
+
+func safeMetricDialContextWithTimeout(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+	switch network {
+	case "tcp", "tcp4", "tcp6":
+	default:
+		return nil, fmt.Errorf("%w: metric dial network %q is not permitted", ErrInvalidArgument, network)
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := safeMetricLookupHost(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: timeout}
+	var lastErr error
+	for _, ipStr := range ips {
+		if network == "tcp4" || network == "tcp6" {
+			ip, err := netip.ParseAddr(ipStr)
+			if err != nil {
+				continue
+			}
+			if network == "tcp4" && !ip.Is4() {
+				continue
+			}
+			if network == "tcp6" && !ip.Is6() {
+				continue
+			}
+		}
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ipStr, port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("metric: no compatible IP addresses for %s (%s)", addr, network)
+}
 
 // Store is the main metric storage handle.
 //
@@ -92,6 +229,74 @@ type Store struct {
 	sqlitePingMerged bool
 }
 
+type sqliteHookConnector struct {
+	driver *sqlite3.SQLiteDriver
+	dsn    string
+}
+
+func (c *sqliteHookConnector) Connect(_ context.Context) (driver.Conn, error) {
+	return c.driver.Open(c.dsn)
+}
+
+func (c *sqliteHookConnector) Driver() driver.Driver {
+	return c.driver
+}
+
+func (s *Store) openSQLiteDBWithHook(dsn string, cacheSizeKB int, readOnly bool) *sql.DB {
+	drv := &sqlite3.SQLiteDriver{
+		ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+			return s.applySQLiteConnectPragmas(conn, cacheSizeKB, readOnly)
+		},
+	}
+	return sql.OpenDB(&sqliteHookConnector{driver: drv, dsn: dsn})
+}
+
+func (s *Store) sqliteConnectPragmas(cacheSizeKB int, readOnly bool) []string {
+	if cacheSizeKB <= 0 {
+		cacheSizeKB = s.cfg.SQLite.CacheSizeKB
+	}
+	pragmas := make([]string, 0, 12)
+	if !readOnly && s.cfg.AutoMigrate && s.cfg.SQLite.PageSize > 0 {
+		pragmas = append(pragmas, fmt.Sprintf("PRAGMA page_size = %d", s.cfg.SQLite.PageSize))
+	}
+	// Apply busy_timeout before journal_mode = WAL so external DB connections
+	// wait rather than failing immediately if another handle holds a lock.
+	pragmas = append(pragmas,
+		fmt.Sprintf("PRAGMA busy_timeout = %d", durationMillis(s.cfg.SQLite.BusyTimeout)),
+	)
+	if !readOnly && s.cfg.AutoMigrate {
+		pragmas = append(pragmas,
+			"PRAGMA journal_mode = WAL",
+			sqliteSynchronousPragma(s.cfg.SQLite.PerformanceProfile),
+			fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", s.cfg.SQLite.WALAutoCheckpoint),
+			fmt.Sprintf("PRAGMA journal_size_limit = %d", s.cfg.SQLite.JournalSizeLimitBytes),
+		)
+	}
+	pragmas = append(pragmas,
+		"PRAGMA foreign_keys = ON",
+		fmt.Sprintf("PRAGMA cache_size = -%d", cacheSizeKB),
+		fmt.Sprintf("PRAGMA mmap_size = %d", s.cfg.SQLite.MMapSizeBytes),
+	)
+	if s.cfg.SQLite.TempStoreMemory {
+		pragmas = append(pragmas, "PRAGMA temp_store = MEMORY")
+	} else {
+		pragmas = append(pragmas, "PRAGMA temp_store = FILE")
+	}
+	if readOnly {
+		pragmas = append(pragmas, "PRAGMA query_only = ON")
+	}
+	return pragmas
+}
+
+func (s *Store) applySQLiteConnectPragmas(conn *sqlite3.SQLiteConn, cacheSizeKB int, readOnly bool) error {
+	for _, pragma := range s.sqliteConnectPragmas(cacheSizeKB, readOnly) {
+		if _, err := conn.Exec(pragma, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // IsVirtualMetric reports whether a public metric is projected from another
 // physical series and must therefore be omitted from storage maintenance jobs.
 func (s *Store) IsVirtualMetric(metricName string) bool {
@@ -111,12 +316,23 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	var pgConnCfg *pgx.ConnConfig
 	if cfg.Driver == DriverMySQL && cfg.DB == nil {
-		sanitized, err := sanitizeMySQLDSN(cfg.DSN)
+		sanitized, err := SanitizeMySQLDSN(cfg.DSN)
 		if err != nil {
 			return nil, err
 		}
 		cfg.DSN = sanitized
+	}
+	if cfg.Driver == DriverPostgreSQL && cfg.DB == nil {
+		parsedCfg, err := parsePostgreSQLConfig(cfg.DSN)
+		if err != nil {
+			return nil, err
+		}
+		cfg.DSN = strings.TrimSpace(cfg.DSN)
+		parsedCfg.LookupFunc = safeMetricLookupHost
+		parsedCfg.DialFunc = makeSafeMetricDialFunc(parsedCfg.ConnectTimeout)
+		pgConnCfg = parsedCfg
 	}
 	if cfg.Driver == DriverSQLite {
 		var err error
@@ -160,8 +376,23 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 
 	if cfg.DB != nil {
 		s.db = cfg.DB
+	} else if cfg.Driver == DriverSQLite {
+		s.db = s.openSQLiteDBWithHook(cfg.DSN, cfg.SQLite.CacheSizeKB, false)
+		s.ownedDB = true
+	} else if cfg.Driver == DriverPostgreSQL && pgConnCfg != nil {
+		s.db = stdlib.OpenDB(*pgConnCfg)
+		s.ownedDB = true
 	} else {
-		db, err := sql.Open(cfg.driverName(), cfg.DSN)
+		openDSN := cfg.DSN
+		if cfg.Driver == DriverMySQL {
+			ensureSafeMySQLDialRegistered()
+			var err error
+			openDSN, err = rewriteMySQLDSNForSafeDial(cfg.DSN)
+			if err != nil {
+				return nil, err
+			}
+		}
+		db, err := sql.Open(cfg.driverName(), openDSN)
 		if err != nil {
 			return nil, err
 		}
@@ -186,11 +417,8 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		return nil, err
 	}
 
-	if cfg.Driver == DriverSQLite {
+	if cfg.Driver == DriverSQLite && cfg.DB != nil {
 		if err := s.configureSQLitePool(ctx, s.db, 1, cfg.SQLite.CacheSizeKB); err != nil {
-			if s.ownedDB {
-				_ = s.db.Close()
-			}
 			return nil, err
 		}
 	}
@@ -246,35 +474,26 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	// Open the optional read pool only after migrations finish. This keeps a
 	// second SQLite connection from holding stale schema state or read locks
 	// while an existing database is upgraded atomically.
-	if cfg.Driver == DriverSQLite && cfg.SQLite.ReadPoolSize > 1 && cfg.DB == nil && !isMemoryDSN(cfg.DSN) {
+	if cfg.Driver == DriverSQLite && cfg.SQLite.ReadPoolSize > 0 && cfg.DB == nil && !IsMemoryDSN(cfg.DSN) {
 		// The primary connection uses BEGIN IMMEDIATE to serialize writers. Reads
 		// need a deferred transaction so a V4 hot/block snapshot does not reserve
 		// the write lock while it is being decoded.
 		readDSN := setSQLiteDSNParam(cfg.DSN, "_txlock", "deferred")
-		readDB, err := sql.Open(cfg.driverName(), readDSN)
-		if err != nil {
-			if s.ownedDB {
-				_ = s.db.Close()
-			}
-			return nil, err
+		readDSN = setSQLiteDSNParam(readDSN, "_query_only", "1")
+		if strings.HasPrefix(strings.TrimSpace(readDSN), "file:") {
+			readDSN = setSQLiteDSNParam(readDSN, "mode", "ro")
 		}
+		readCacheKB := cfg.SQLite.ReadCacheSizeKB
+		if readCacheKB <= 0 {
+			readCacheKB = cfg.SQLite.CacheSizeKB
+		}
+		readDB := s.openSQLiteDBWithHook(readDSN, readCacheKB, true)
 		readDB.SetMaxOpenConns(cfg.SQLite.ReadPoolSize)
 		readDB.SetMaxIdleConns(cfg.SQLite.ReadPoolSize)
 		if cfg.ConnMaxLifetime > 0 {
 			readDB.SetConnMaxLifetime(cfg.ConnMaxLifetime)
 		}
 		if err := pingDatabaseWithTimeout(ctx, readDB, cfg.ConnectTimeout); err != nil {
-			_ = readDB.Close()
-			if s.ownedDB {
-				_ = s.db.Close()
-			}
-			return nil, err
-		}
-		readCacheKB := cfg.SQLite.ReadCacheSizeKB
-		if readCacheKB <= 0 {
-			readCacheKB = cfg.SQLite.CacheSizeKB
-		}
-		if err := s.configureSQLitePool(ctx, readDB, cfg.SQLite.ReadPoolSize, readCacheKB); err != nil {
 			_ = readDB.Close()
 			if s.ownedDB {
 				_ = s.db.Close()
@@ -331,15 +550,17 @@ func prepareSQLiteConfig(cfg Config) (Config, error) {
 	// MMapSizeBytes 0 disables mmap on purpose. Do not substitute a large
 	// mapping here: that reserved the whole metrics file (and more) in RSS.
 	if cfg.SQLite.WALAutoCheckpoint == 0 {
-		cfg.SQLite.WALAutoCheckpoint = 256
+		cfg.SQLite.WALAutoCheckpoint = 1000
 	}
 	if cfg.SQLite.JournalSizeLimitBytes == 0 {
-		cfg.SQLite.JournalSizeLimitBytes = 1024 * 1024
+		cfg.SQLite.JournalSizeLimitBytes = 8 * 1024 * 1024
 	}
 
 	if cfg.DB == nil {
-		if err := ensureSQLiteDir(cfg.DSN); err != nil {
-			return cfg, err
+		if cfg.AutoMigrate {
+			if err := ensureSQLiteDir(cfg.DSN); err != nil {
+				return cfg, err
+			}
 		}
 		cfg.DSN = appendSQLiteDSNParam(cfg.DSN, "_busy_timeout", fmt.Sprintf("%d", durationMillis(cfg.SQLite.BusyTimeout)))
 	}
@@ -350,8 +571,11 @@ func prepareSQLiteConfig(cfg Config) (Config, error) {
 //
 // ensureSQLiteDir 根据 SQLite DSN 创建文件数据库所在目录。
 func ensureSQLiteDir(dsn string) error {
-	path := sqliteFilePath(dsn)
-	if path == "" || path == ":memory:" || strings.Contains(dsn, "mode=memory") {
+	if IsMemoryDSN(dsn) {
+		return nil
+	}
+	path := SQLiteFilePath(dsn)
+	if path == "" || path == ":memory:" {
 		return nil
 	}
 	dir := filepath.Dir(filepath.FromSlash(path))
@@ -361,29 +585,45 @@ func ensureSQLiteDir(dsn string) error {
 	return os.MkdirAll(dir, 0755)
 }
 
-// sqliteFilePath extracts the filesystem path portion of a SQLite DSN, dropping
-// the "file:" scheme prefix and any query string.
+// SQLiteFilePath extracts the filesystem path portion of a SQLite DSN,
+// stripping a lowercase "file:" scheme prefix, any "#fragment", and any
+// "?query" string.
 //
-// sqliteFilePath 从 SQLite DSN 中提取文件路径部分，并去掉 file: 前缀和
-// 查询字符串。
-func sqliteFilePath(dsn string) string {
-	path := strings.TrimPrefix(dsn, "file:")
-	if idx := strings.Index(path, "?"); idx >= 0 {
+// SQLiteFilePath 从 SQLite DSN 中提取文件路径部分，去掉小写 file: 前缀、
+// #fragment 和查询字符串。
+func SQLiteFilePath(dsn string) string {
+	path := strings.TrimSpace(dsn)
+	path = strings.TrimPrefix(path, "file:")
+	if idx := strings.IndexByte(path, '#'); idx >= 0 {
 		path = path[:idx]
 	}
-	return path
+	if idx := strings.IndexByte(path, '?'); idx >= 0 {
+		path = path[:idx]
+	}
+	return strings.TrimSpace(path)
 }
 
-// isMemoryDSN reports whether the DSN refers to an in-memory SQLite database,
+// IsMemoryDSN reports whether the DSN refers to an in-memory SQLite database,
 // which cannot be shared across independent connection pools.
 //
-// isMemoryDSN 判断 DSN 是否指向内存 SQLite 数据库；这种数据库不能在独立
+// IsMemoryDSN 判断 DSN 是否指向内存 SQLite 数据库；这种数据库不能在独立
 // 连接池之间共享。
-func isMemoryDSN(dsn string) bool {
-	if strings.Contains(dsn, "mode=memory") {
+func IsMemoryDSN(dsn string) bool {
+	if SQLiteFilePath(dsn) == ":memory:" {
 		return true
 	}
-	return sqliteFilePath(dsn) == ":memory:"
+	trimmed := strings.TrimSpace(dsn)
+	if idx := strings.IndexByte(trimmed, '#'); idx >= 0 {
+		trimmed = trimmed[:idx]
+	}
+	if _, rawQuery, ok := strings.Cut(trimmed, "?"); ok {
+		if values, err := url.ParseQuery(rawQuery); err == nil {
+			if strings.EqualFold(strings.TrimSpace(values.Get("mode")), "memory") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // configureSQLite applies SQLite PRAGMA settings.
@@ -422,32 +662,7 @@ type sqlitePragmaExecer interface {
 }
 
 func (s *Store) configureSQLiteConnection(ctx context.Context, db sqlitePragmaExecer, cacheSizeKB int) error {
-	if s.cfg.SQLite.PageSize > 0 {
-		if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA page_size = %d", s.cfg.SQLite.PageSize)); err != nil {
-			return err
-		}
-	}
-
-	if cacheSizeKB <= 0 {
-		cacheSizeKB = s.cfg.SQLite.CacheSizeKB
-	}
-	pragmas := []string{
-		"PRAGMA journal_mode = WAL",
-		"PRAGMA foreign_keys = ON",
-		sqliteSynchronousPragma(s.cfg.SQLite.PerformanceProfile),
-		fmt.Sprintf("PRAGMA busy_timeout = %d", durationMillis(s.cfg.SQLite.BusyTimeout)),
-		fmt.Sprintf("PRAGMA cache_size = -%d", cacheSizeKB),
-		fmt.Sprintf("PRAGMA mmap_size = %d", s.cfg.SQLite.MMapSizeBytes),
-		fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", s.cfg.SQLite.WALAutoCheckpoint),
-		fmt.Sprintf("PRAGMA journal_size_limit = %d", s.cfg.SQLite.JournalSizeLimitBytes),
-	}
-	if s.cfg.SQLite.TempStoreMemory {
-		pragmas = append(pragmas, "PRAGMA temp_store = MEMORY")
-	} else {
-		pragmas = append(pragmas, "PRAGMA temp_store = FILE")
-	}
-
-	for _, pragma := range pragmas {
+	for _, pragma := range s.sqliteConnectPragmas(cacheSizeKB, false) {
 		if _, err := db.ExecContext(ctx, pragma); err != nil {
 			return err
 		}
@@ -493,6 +708,11 @@ func (s *Store) Close() error {
 		}
 	}
 	if s.ownedDB && s.db != nil {
+		if s.cfg.Driver == DriverSQLite && s.cfg.AutoMigrate {
+			optCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = optimizeSQLite(optCtx, s.db)
+			cancel()
+		}
 		if err := s.db.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
@@ -1622,19 +1842,12 @@ func (s *Store) LatestBefore(ctx context.Context, metricName, entityID string, b
 	var err error
 	found := false
 	if s.sqliteStorageV4 && beforeNano > math.MinInt64 {
-		points, queryErr := s.querySQLiteV4Snapshot(ctx, Query{
-			MetricName: metricName,
-			EntityID:   entityID,
-			Start:      time.Unix(0, math.MinInt64).UTC(),
-			End:        time.Unix(0, beforeNano-1).UTC(),
-			Order:      OrderDesc,
-			Limit:      1,
-		})
+		point, ok, queryErr := s.latestSQLiteV4PointBefore(ctx, metricName, entityID, beforeNano)
 		if queryErr != nil {
 			return Point{}, false, queryErr
 		}
-		if len(points) > 0 {
-			latest = points[0]
+		if ok {
+			latest = point
 			found = true
 		}
 	}

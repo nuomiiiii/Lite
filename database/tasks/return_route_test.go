@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/utils"
@@ -901,4 +902,27 @@ func seedReturnRouteQueryData(t *testing.T) (*gorm.DB, []models.ReturnRouteTask)
 		t.Fatal(err)
 	}
 	return db, tasks
+}
+
+func TestTruncateUTF8Bytes(t *testing.T) {
+	// Multi-byte UTF-8 (Chinese: 3 bytes each; emoji: 4 bytes) must never split a rune.
+	s := strings.Repeat("中文", 200) + "🚀"
+	for _, limit := range []int{0, 1, 2, 3, 4, 5, 6, 7, 1024} {
+		got := truncateUTF8Bytes(s, limit)
+		if len(got) > limit {
+			t.Fatalf("limit=%d: len=%d exceeds limit", limit, len(got))
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("limit=%d: truncated string is not valid UTF-8: %q", limit, got)
+		}
+	}
+	if got := truncateUTF8Bytes("你好世界", 5); got != "你" {
+		t.Fatalf("truncateUTF8Bytes(你好世界, 5) = %q, want 你", got)
+	}
+	if got := truncateUTF8Bytes("你好世界", 6); got != "你好" {
+		t.Fatalf("truncateUTF8Bytes(你好世界, 6) = %q, want 你好", got)
+	}
+	if got := truncateUTF8Bytes("hello", 10); got != "hello" {
+		t.Fatalf("truncateUTF8Bytes(hello, 10) = %q, want hello", got)
+	}
 }

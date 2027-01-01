@@ -140,7 +140,10 @@ func TestPublicClientsSnapshotHidesNodeImmediately(t *testing.T) {
 	}
 
 	// Single-node guest query ("get <uuid>") must also immediately omit it.
-	single := buildWSClientsPayload(context.Background(), db, false, "", nodeUUID)
+	single, err := buildWSClientsPayload(context.Background(), db, false, "", nodeUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(single.Online) != 0 || len(single.Data) != 0 {
 		raw, _ := json.Marshal(single)
 		t.Fatalf("hidden node leaked in single-node guest payload: %s", raw)

@@ -18,7 +18,6 @@ const (
 	MaxArchiveSize    int64 = 4 << 30
 	maxArchiveEntries       = 100_000
 	MarkupName              = "lite-backup-markup"
-	LegacyMarkupName        = "komari-backup-markup"
 )
 
 // RestoreLock prevents a second upload from replacing the already validated
@@ -128,8 +127,8 @@ func normalizedArchivePath(name string) (string, error) {
 	return cleaned, nil
 }
 
-// ValidateArchive requires the upstream-compatible root layout and bounds all
-// archive entries before the startup path is allowed to replace current data.
+// ValidateArchive requires the Lite root layout and bounds all archive entries
+// before the startup path is allowed to replace current data.
 func ValidateArchive(archivePath string) error {
 	reader, err := zip.OpenReader(archivePath)
 	if err != nil {
@@ -156,10 +155,10 @@ func ValidateArchive(archivePath string) error {
 		if entry.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("backup archive contains unsupported symbolic link %q", name)
 		}
-		if name == MarkupName || name == LegacyMarkupName {
+		if name == MarkupName {
 			hasMarkup = true
 		}
-		if name == "lite.db" || name == "komari.db" {
+		if name == "lite.db" {
 			if !entry.FileInfo().IsDir() {
 				hasMainDatabase = true
 			}
@@ -170,10 +169,10 @@ func ValidateArchive(archivePath string) error {
 		expandedSize += entry.UncompressedSize64
 	}
 	if !hasMarkup {
-		return fmt.Errorf("invalid backup file: missing lite-backup-markup or komari-backup-markup file")
+		return fmt.Errorf("invalid backup file: missing lite-backup-markup file")
 	}
 	if !hasMainDatabase {
-		return fmt.Errorf("invalid backup file: missing lite.db or komari.db")
+		return fmt.Errorf("invalid backup file: missing lite.db")
 	}
 	return nil
 }

@@ -206,3 +206,50 @@ func TestSaveClientRebindsAllowanceWhenResetTimeChanges(t *testing.T) {
 	assert.Equal(t, currentTrafficCycleAt(trafficDay(15), "12:38:12", "UTC", time.Now().UTC()), client.TrafficResetCycle)
 	assert.NotEqual(t, "2026-09-15T00:00:00Z", client.TrafficResetCycle)
 }
+
+func TestApplyClientDisplayFieldsAndPersistBatchesRollover(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:traffic-allowance-batch-rollover?mode=memory&cache=shared"), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&models.Client{}))
+
+	day1 := 1
+	require.NoError(t, db.Create(&models.Client{
+		UUID: "expired-1", Token: "tok-1", TrafficLimit: 100, TrafficResetDay: &day1,
+		TrafficResetAllowance: 50, TrafficResetCycle: "2026-07-01",
+	}).Error)
+	require.NoError(t, db.Create(&models.Client{
+		UUID: "expired-2", Token: "tok-2", TrafficLimit: 200, TrafficResetDay: &day1,
+		TrafficResetAllowance: 75, TrafficResetCycle: "2026-07-01",
+	}).Error)
+	require.NoError(t, db.Create(&models.Client{
+		UUID: "current-1", Token: "tok-3", TrafficLimit: 300, TrafficResetDay: &day1,
+		TrafficResetAllowance: 25, TrafficResetCycle: "2026-08-01",
+	}).Error)
+	require.NoError(t, db.Create(&models.Client{
+		UUID: "plain-1", Token: "tok-4", TrafficLimit: 400, TrafficResetDay: &day1,
+	}).Error)
+
+	var candidates []models.Client
+	require.NoError(t, db.
+		Select("uuid", "traffic_reset_day", "traffic_reset_time", "traffic_reset_timezone", "traffic_reset_allowance", "traffic_reset_cycle").
+		Where("traffic_reset_allowance != 0 OR traffic_reset_cycle != ''").
+		Find(&candidates).Error)
+	assert.Len(t, candidates, 3, "plain clients without reset allowance/cycle must be skipped")
+
+	now := time.Date(2026, time.August, 2, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, applyClientDisplayFieldsAndPersist(db, candidates, now))
+
+	var expired1, expired2, current1 models.Client
+	require.NoError(t, db.First(&expired1, "uuid = ?", "expired-1").Error)
+	require.NoError(t, db.First(&expired2, "uuid = ?", "expired-2").Error)
+	require.NoError(t, db.First(&current1, "uuid = ?", "current-1").Error)
+	assert.Zero(t, expired1.TrafficResetAllowance)
+	assert.Empty(t, expired1.TrafficResetCycle)
+	assert.Zero(t, expired2.TrafficResetAllowance)
+	assert.Empty(t, expired2.TrafficResetCycle)
+	assert.Equal(t, int64(25), current1.TrafficResetAllowance)
+	assert.Equal(t, "2026-08-01", current1.TrafficResetCycle)
+
+	// Second pass with no pending rollovers is a clean no-op.
+	require.NoError(t, applyClientDisplayFieldsAndPersist(db, []models.Client{current1}, now))
+}

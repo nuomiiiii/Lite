@@ -153,3 +153,55 @@ func TestRemapCalibrationDoesNotDiscardRetainedFirstDay(t *testing.T) {
 	require.NoError(t, db.Model(&models.TrafficCycleFirstDay{}).Where("client = ?", client.UUID).Count(&firstDayCount).Error)
 	assert.Equal(t, int64(0), firstDayCount, "first day still within 24h retention must not be pre-sealed as recovered zero")
 }
+
+func TestDayOneCustomClockCalibrationSurvivesRetentionExpiry(t *testing.T) {
+	db := openCalibrationTestDB(t, "calibration-day-one-custom-clock")
+	InvalidateCalibratedCycleCache()
+	t.Cleanup(InvalidateCalibratedCycleCache)
+
+	day := 11
+	client := models.Client{
+		UUID:                 "node-day1",
+		TrafficResetDay:      &day,
+		TrafficResetTime:     "23:00:21",
+		TrafficResetTimezone: "Asia/Shanghai",
+	}
+	require.NoError(t, db.Create(&client).Error)
+
+	// Calibrate on day 1 of the custom-clock cycle (same Beijing day as cycleStart).
+	dayOneAt := time.Date(2026, time.December, 11, 23, 30, 0, 0, BeijingLocation)
+	setTestCalibrationMetricUsage(t, func(context.Context, string, time.Time, time.Time) (Usage, error) {
+		return Usage{Up: 100, Down: 200}, nil
+	})
+	snap, err := CalibrateCurrentCycle(context.Background(), db, client, Usage{Up: 5000, Down: 6000}, "admin", dayOneAt)
+	require.NoError(t, err)
+	assert.True(t, snap.HistoryComplete)
+	assert.Equal(t, Usage{Up: 5000, Down: 6000}, snap.Effective)
+
+	// Advance 3 days past 24h metric retention without Maintain ever sealing day 1.
+	laterAt := time.Date(2026, time.December, 14, 12, 0, 0, 0, BeijingLocation)
+	setTestCalibrationMetricUsage(t, func(context.Context, string, time.Time, time.Time) (Usage, error) {
+		return Usage{}, nil
+	})
+	for d := 12; d <= 13; d++ {
+		require.NoError(t, db.Create(&models.TrafficDailyLedger{
+			Client: client.UUID,
+			Day:    time.Date(2026, time.December, d, 0, 0, 0, 0, BeijingLocation).Format(time.DateOnly),
+		}).Error)
+	}
+	InvalidateCalibratedCycleCache()
+
+	usages, unavailable, err := CurrentCalibratedCycleState(context.Background(), db, laterAt)
+	require.NoError(t, err)
+	assert.Empty(t, unavailable, "day-1 calibrated node must not become unavailable after 24h retention")
+	assert.Equal(t, Usage{Up: 5000, Down: 6000}, usages[client.UUID])
+}
+
+func TestOnCalibrationInvalidatedCallbackRunsOnInvalidate(t *testing.T) {
+	called := 0
+	OnCalibrationInvalidated(func() {
+		called++
+	})
+	InvalidateCalibratedCycleCache()
+	assert.GreaterOrEqual(t, called, 1)
+}

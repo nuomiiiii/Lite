@@ -2,6 +2,7 @@ package metricstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/nuomiiiii/lite/pkg/metric"
@@ -10,6 +11,9 @@ import (
 // BackupSQLite keeps the active Store stable while producing a consistent
 // point-in-time snapshot of all raw, rollup, digest, and migration data.
 func BackupSQLite(ctx context.Context, destination string) error {
+	if err := FlushReportBatch(ctx); err != nil && !errors.Is(err, ErrReportBatchStopped) {
+		return fmt.Errorf("flush pending metrics before backup: %w", err)
+	}
 	if err := storeOperations.AcquireShared(ctx); err != nil {
 		return fmt.Errorf("wait for metric store before backup: %w", err)
 	}

@@ -2,9 +2,11 @@ package tasks
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nuomiiiii/lite/database/dbcore"
@@ -128,25 +130,27 @@ func deletePingTaskRows(db *gorm.DB, ids []uint) error {
 }
 
 // EditPingTask 批量更新延迟监测任务配置。
+// 仅对被移除的 (client, taskID) 分配加写保护，避免误丢保留节点队列中的正常 Ping。
 func EditPingTask(tasks []*models.PingTask) error {
-	taskIDs := editedPingTaskIDs(tasks)
-	metricstore.BlockPingTaskWrites(taskIDs)
-	defer metricstore.UnblockPingTaskWrites(taskIDs)
-
-	_, err := editPingTasks(dbcore.GetDBInstance(), tasks)
-	if err != nil {
+	_, committed, err := editPingTasksCore(dbcore.GetDBInstance(), tasks)
+	if !committed {
 		return err
 	}
 	reloadErr := ReloadPingSchedule()
 	if cleanupErr := metricstore.ProcessPendingCleanupJobs(context.Background(), dbcore.GetDBInstance()); cleanupErr != nil {
 		logger.Errorf("metricstore", "Ping assignments were removed; metric cleanup remains queued: %v", cleanupErr)
 	}
-	return reloadErr
+	return errors.Join(err, reloadErr)
 }
 
 func editPingTasks(db *gorm.DB, tasks []*models.PingTask) ([]metricstore.PingAssignment, error) {
+	removed, _, err := editPingTasksCore(db, tasks)
+	return removed, err
+}
+
+func editPingTasksCore(db *gorm.DB, tasks []*models.PingTask) ([]metricstore.PingAssignment, bool, error) {
 	if len(tasks) == 0 {
-		return nil, fmt.Errorf("at least one ping task is required")
+		return nil, false, fmt.Errorf("at least one ping task is required")
 	}
 	removedAssignments := make([]metricstore.PingAssignment, 0)
 	type pendingPingLossDefault struct {
@@ -154,7 +158,7 @@ func editPingTasks(db *gorm.DB, tasks []*models.PingTask) ([]metricstore.PingAss
 		clients []string
 	}
 	pendingDefaults := make([]pendingPingLossDefault, 0)
-	identityChangedTasks := make([]models.PingTask, 0)
+	var blockedAssignments []metricstore.PingAssignment
 	err := db.Transaction(func(tx *gorm.DB) error {
 		hasLegacyPingRecords := tx.Migrator().HasTable("ping_records")
 		for _, task := range tasks {
@@ -178,9 +182,6 @@ func editPingTasks(db *gorm.DB, tasks []*models.PingTask) ([]metricstore.PingAss
 				return err
 			}
 			if pingTaskIdentityChanged(existing, *task) {
-				identityChangedTasks = append(identityChangedTasks, models.PingTask{
-					Id: task.Id, Type: task.Type, Target: task.Target,
-				})
 				if err := resetPingLossLearningForTaskIdentity(tx, *task, time.Now().UTC()); err != nil {
 					return err
 				}
@@ -208,37 +209,36 @@ func editPingTasks(db *gorm.DB, tasks []*models.PingTask) ([]metricstore.PingAss
 				}
 			}
 		}
+		// Block removed assignments BEFORE COMMIT so the background cleanup worker
+		// cannot finish & unblock the job before this guard is installed.
+		if len(removedAssignments) > 0 {
+			metricstore.BlockPingAssignmentWrites(removedAssignments)
+			blockedAssignments = removedAssignments
+		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		if len(blockedAssignments) > 0 {
+			metricstore.UnblockPingAssignmentWrites(blockedAssignments)
+		}
+		return nil, false, err
 	}
 	if len(pendingDefaults) > 0 {
 		pingLossDefault, defaultErr := notificationdefaults.GetPingLossNotificationDefaultConfig()
 		if defaultErr != nil {
-			return nil, defaultErr
+			return removedAssignments, true, defaultErr
 		}
 		latencyDefault, defaultErr := notificationdefaults.GetLatencyAnomalyNotificationDefaultConfig()
 		if defaultErr != nil {
-			return nil, defaultErr
+			return removedAssignments, true, defaultErr
 		}
 		for _, pending := range pendingDefaults {
 			if err := notificationdefaults.ApplyLoadedPingHealthDefaultsToTaskClients(db, pingLossDefault, latencyDefault, pending.taskID, pending.clients); err != nil {
-				return nil, err
+				return removedAssignments, true, err
 			}
 		}
 	}
-	for _, changed := range identityChangedTasks {
-		if err := resetPingLossLearningForTaskIdentity(db, changed, time.Now().UTC()); err != nil {
-			return nil, err
-		}
-	}
-	// Keep just-removed client/task series closed across cleanup retries. The
-	// broader task guard held by EditPingTask is released when that edit
-	// returns, but a failed metric-store deletion must not let new points enter
-	// the same series and then be erased by a later retry.
-	metricstore.BlockPingAssignmentWrites(removedAssignments)
-	return removedAssignments, nil
+	return removedAssignments, true, nil
 }
 
 func pingTaskIdentityChanged(existing, next models.PingTask) bool {
@@ -278,22 +278,6 @@ func resetPingLossLearningForTaskIdentity(tx *gorm.DB, task models.PingTask, now
 		}
 	}
 	return nil
-}
-
-func editedPingTaskIDs(tasks []*models.PingTask) []uint {
-	seen := make(map[uint]struct{}, len(tasks))
-	ids := make([]uint, 0, len(tasks))
-	for _, task := range tasks {
-		if task == nil || task.Id == 0 {
-			continue
-		}
-		if _, ok := seen[task.Id]; ok {
-			continue
-		}
-		seen[task.Id] = struct{}{}
-		ids = append(ids, task.Id)
-	}
-	return ids
 }
 
 func addedPingTaskClients(previous, next models.StringArray) []string {
@@ -345,7 +329,7 @@ func normalizePingClients(clients models.StringArray) models.StringArray {
 }
 
 func GetAllPingTasks() ([]models.PingTask, error) {
-	db := dbcore.GetDBInstance()
+	db := dbcore.GetReadDBInstance()
 	var tasks []models.PingTask
 	if err := db.Order("weight ASC").Order("id ASC").Find(&tasks).Error; err != nil {
 		return nil, err
@@ -397,11 +381,95 @@ func updatePingTaskOrder(db *gorm.DB, order map[uint]int) error {
 // ping 记录已完全迁移到 metric store（指标 ping.latency_ms），运行期读写全部走
 // metric store，旧 ping_records 表不再参与。
 
+const (
+	pingRecordWriteTimeout  = 5 * time.Second
+	pingIngestBurst         = 16.0
+	pingIngestMinRatePerSec = 0.5
+	pingIngestStaleAge      = 10 * time.Minute
+	pingIngestPruneMinSize  = 256
+)
+
+type pingIngestBucketKey struct {
+	client string
+	taskID uint
+}
+
+type pingIngestBucket struct {
+	tokens   float64
+	lastSeen time.Time
+}
+
+type pingIngestRateLimiter struct {
+	mu      sync.Mutex
+	buckets map[pingIngestBucketKey]*pingIngestBucket
+}
+
+var pingIngestLimiter = &pingIngestRateLimiter{
+	buckets: make(map[pingIngestBucketKey]*pingIngestBucket),
+}
+
+func (l *pingIngestRateLimiter) allow(client string, taskID uint, intervalSec int, now time.Time) bool {
+	if intervalSec < 1 {
+		intervalSec = 1
+	}
+	rate := 2.0 / float64(intervalSec)
+	if rate < pingIngestMinRatePerSec {
+		rate = pingIngestMinRatePerSec
+	}
+	key := pingIngestBucketKey{client: client, taskID: taskID}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	bucket, ok := l.buckets[key]
+	if !ok {
+		if len(l.buckets) >= pingIngestPruneMinSize {
+			for k, b := range l.buckets {
+				if now.Sub(b.lastSeen) > pingIngestStaleAge {
+					delete(l.buckets, k)
+				}
+			}
+		}
+		l.buckets[key] = &pingIngestBucket{
+			tokens:   pingIngestBurst - 1,
+			lastSeen: now,
+		}
+		return true
+	}
+	if elapsed := now.Sub(bucket.lastSeen).Seconds(); elapsed > 0 {
+		bucket.tokens += elapsed * rate
+		if bucket.tokens > pingIngestBurst {
+			bucket.tokens = pingIngestBurst
+		}
+	}
+	bucket.lastSeen = now
+	if bucket.tokens < 1 {
+		return false
+	}
+	bucket.tokens--
+	return true
+}
+
+func (l *pingIngestRateLimiter) pruneUnassigned() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for k := range l.buckets {
+		if !utils.IsPingTaskAssigned(k.taskID, k.client) {
+			delete(l.buckets, k)
+		}
+	}
+}
+
 func SavePingRecord(record models.PingRecord) error {
-	if !utils.IsPingTaskAssigned(record.TaskId, record.Client) {
+	intervalSec, assigned := utils.PingTaskAssignedInterval(record.TaskId, record.Client)
+	if !assigned {
 		return fmt.Errorf("ping task %d is not assigned to client %s", record.TaskId, record.Client)
 	}
-	return metricstore.WritePingRecord(context.Background(), record)
+	if !pingIngestLimiter.allow(record.Client, record.TaskId, intervalSec, time.Now().UTC()) {
+		return fmt.Errorf("ping rate limit exceeded for task %d client %s", record.TaskId, record.Client)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), pingRecordWriteTimeout)
+	defer cancel()
+	return metricstore.WritePingRecord(ctx, record)
 }
 
 func DeleteAllPingRecords() error {
@@ -409,12 +477,16 @@ func DeleteAllPingRecords() error {
 }
 
 func ReloadPingSchedule() error {
-	db := dbcore.GetDBInstance()
+	db := dbcore.GetReadDBInstance()
 	var pingTasks []models.PingTask
 	if err := db.Find(&pingTasks).Error; err != nil {
 		return err
 	}
-	return utils.ReloadPingSchedule(pingTasks)
+	if err := utils.ReloadPingSchedule(pingTasks); err != nil {
+		return err
+	}
+	pingIngestLimiter.pruneUnassigned()
+	return nil
 }
 
 // AddDefaultOnClientUUID 在新客户端注册后，把该 UUID 追加到所有 default_on=true 的任务的 clients 中（去重）。

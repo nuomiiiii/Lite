@@ -3,26 +3,16 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/nuomiiiii/lite/cmd/flags"
 
 	"github.com/spf13/cobra"
 )
 
-func GetEnvFirst(defaultValue string, keys ...string) string {
-	for _, key := range keys {
-		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-			return value
-		}
-	}
-	return defaultValue
-}
-
 var RootCmd = &cobra.Command{
 	Use:   "Lite",
-	Short: "轻量.Lite is a simple server monitoring tool",
-	Long: `轻量.Lite is a simple server monitoring tool. 
+	Short: "Lite is a simple server monitoring tool",
+	Long: `Lite is a simple server monitoring tool. 
 Made by Nomi with love.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		cmd.SetArgs([]string{"server"})

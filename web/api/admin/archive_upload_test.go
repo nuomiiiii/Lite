@@ -51,6 +51,10 @@ func archiveUploadRouter(t *testing.T) *gin.Engine {
 		ctx.Next()
 	})
 	handler := newArchiveUploadHandler(archiveUploadStore(t))
+	// Archive staging tests exercise upload chunking/validation without a real
+	// user DB; backup 2FA gating is verified separately by TestBackupUploadInitEnforcesSensitive2FA.
+	handler.BeforeInit = nil
+	handler.OnMerged = nil
 	group := router.Group("/api/admin/upload")
 	group.POST("/init", handler.Init)
 	group.POST("/chunk", handler.Chunk)
@@ -137,9 +141,9 @@ func TestChunkedBackupUploadStagesOnlyValidatedArchive(t *testing.T) {
 	runRestartImmediately(t)
 	router := archiveUploadRouter(t)
 	archive := themeArchive(t, map[string]string{
-		"lite.db":              "sqlite-data",
-		"metrics.db":           "metrics-data",
-		"komari-backup-markup": "full",
+		"lite.db":            "sqlite-data",
+		"metrics.db":         "metrics-data",
+		"lite-backup-markup": "full",
 	})
 	response := uploadArchiveThroughHandler(t, router, upload.PurposeBackup, "backup.zip", archive)
 	if response.Code != http.StatusOK {
@@ -167,7 +171,7 @@ func TestChunkedBackupUploadFailurePreservesExistingStagedBackup(t *testing.T) {
 		"not zip":        []byte("not a zip"),
 		"missing marker": themeArchive(t, map[string]string{"lite.db": "sqlite-data"}),
 		"missing database": themeArchive(t, map[string]string{
-			"komari-backup-markup": "config",
+			"lite-backup-markup": "config",
 		}),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -266,6 +270,10 @@ func TestChunkedThemeUploadThroughBuiltInHTTPSRedirect(t *testing.T) {
 		ctx.Next()
 	})
 	handler := newArchiveUploadHandler(archiveUploadStore(t))
+	// Archive staging tests exercise upload chunking/validation without a real
+	// user DB; backup 2FA gating is verified separately by TestBackupUploadInitEnforcesSensitive2FA.
+	handler.BeforeInit = nil
+	handler.OnMerged = nil
 	group := router.Group("/api/admin/upload")
 	group.POST("/init", handler.Init)
 	group.POST("/chunk", handler.Chunk)

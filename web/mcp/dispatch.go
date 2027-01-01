@@ -9,49 +9,80 @@ import (
 	"github.com/nuomiiiii/lite/web/api/remote"
 )
 
-func dispatchMCPExec(uuid string, params v2.MCPExecParams) bool {
-	queued := false
+func enqueueAndPushV2Event(uuid, method string, params any) (bool, func()) {
+	event, flushExpired := agent_runtime.EnqueueV2EventDeferred(uuid, method, params)
+	if event.ID == "" {
+		return false, flushExpired
+	}
+	if conn := agent_runtime.GetConnectedClient(uuid); conn != nil {
+		payload := v2.Request{JSONRPC: v2.Version, Method: event.Method, Params: event.Params, ID: event.ID}
+		if err := conn.WriteJSON(payload); err == nil {
+			agent_runtime.MarkV2EventHandedOff(uuid, event.ID)
+		}
+	}
+	return true, flushExpired
+}
+
+func dispatchGuardedMCPEvent(uuid, leaseID string, expiresAt time.Time, method string, params any, guardedCommit func(enqueue func() bool) bool) bool {
+	dispatched := false
+	var flushExpired []func()
 	accepted := agent_runtime.GuardRemoteDelivery(func() bool {
-		return mcpDispatchAllowed(params.LeaseID, uuid, params.ExpiresAt)
+		allowed, flushes := mcpDispatchAllowedDeferred(leaseID, uuid, expiresAt)
+		flushExpired = append(flushExpired, flushes...)
+		return allowed
 	}, func() {
-		event := agent_runtime.EnqueueV2Event(uuid, v2.MethodAgentMCPExec, params)
-		queued = event.ID != ""
-		if queued {
-			if conn := agent_runtime.GetConnectedClient(uuid); conn != nil {
-				payload := v2.Request{JSONRPC: v2.Version, Method: event.Method, Params: event.Params, ID: event.ID}
-				_ = conn.WriteJSON(payload)
+		enqueue := func() bool {
+			ok, flush := enqueueAndPushV2Event(uuid, method, params)
+			if flush != nil {
+				flushExpired = append(flushExpired, flush)
 			}
+			return ok
+		}
+		if guardedCommit != nil {
+			dispatched = guardedCommit(enqueue)
+		} else {
+			dispatched = enqueue()
 		}
 	})
-	return accepted && queued
+	flushDeferredCallbacks(flushExpired)
+	return accepted && dispatched
+}
+
+func dispatchMCPExec(uuid string, params v2.MCPExecParams) bool {
+	return dispatchGuardedMCPEvent(uuid, params.LeaseID, params.ExpiresAt, v2.MethodAgentMCPExec, params, nil)
 }
 
 func dispatchMCPFile(uuid string, params v2.MCPFileParams) bool {
-	queued := false
-	accepted := agent_runtime.GuardRemoteDelivery(func() bool {
-		return mcpDispatchAllowed(params.LeaseID, uuid, params.ExpiresAt)
-	}, func() {
-		event := agent_runtime.EnqueueV2Event(uuid, v2.MethodAgentMCPFile, params)
-		queued = event.ID != ""
-		if queued {
-			if conn := agent_runtime.GetConnectedClient(uuid); conn != nil {
-				payload := v2.Request{JSONRPC: v2.Version, Method: event.Method, Params: event.Params, ID: event.ID}
-				_ = conn.WriteJSON(payload)
-			}
-		}
-	})
-	return accepted && queued
+	return dispatchGuardedMCPEvent(uuid, params.LeaseID, params.ExpiresAt, v2.MethodAgentMCPFile, params, nil)
 }
 
-func mcpDispatchAllowed(leaseID, uuid string, expiresAt time.Time) bool {
-	if !remote.RemoteManagementEnabled() || !mcpEnabled() {
-		return false
+var (
+	dispatchMCPFileFn     = dispatchMCPFile
+	dispatchMCPTransferFn = dispatchMCPTransfer
+	isRemoteMgmtEnabled   = remote.RemoteManagementEnabled
+)
+
+// dispatchMCPTransfer enforces the global lock ordering:
+//
+//	remoteDeliveryMu -> tr.dispatchMu -> mcpTransfersMu -> tr.mu
+//
+// Callers must NOT hold tr.dispatchMu when invoking dispatchMCPTransfer; instead
+// pass guardedCommit to acquire tr.dispatchMu inside the remoteDeliveryMu
+// critical section and decide whether to enqueue. tr.ioMu is never acquired
+// inside remoteDeliveryMu or terminateTransferWithDispatch.
+func dispatchMCPTransfer(uuid string, params v2.MCPTransferParams, guardedCommit func(enqueue func() bool) bool) bool {
+	return dispatchGuardedMCPEvent(uuid, params.LeaseID, params.ExpiresAt, v2.MethodAgentMCPTransfer, params, guardedCommit)
+}
+
+func mcpDispatchAllowedDeferred(leaseID, uuid string, expiresAt time.Time) (bool, []func()) {
+	if !isRemoteMgmtEnabled() || !isMCPEnabled() {
+		return false, nil
 	}
-	lease, err := loadLiveLease(leaseID, time.Now().UTC())
+	lease, flushes, err := loadLiveLeaseDeferred(leaseID, time.Now().UTC())
 	if err != nil {
-		return false
+		return false, flushes
 	}
-	return mcpDispatchMatchesLease(lease, uuid, expiresAt)
+	return mcpDispatchMatchesLease(lease, uuid, expiresAt), flushes
 }
 
 func mcpDispatchMatchesLease(lease models.MCPLease, uuid string, expiresAt time.Time) bool {
@@ -70,12 +101,18 @@ func mcpMethods() []string {
 		v2.MethodAgentMCPRenew,
 		v2.MethodAgentMCPRevoke,
 		v2.MethodAgentMCPFile,
+		v2.MethodAgentMCPTransfer,
 	}
 }
 
 func DrainMCPDelivery() []agent_runtime.RemovedV2Event {
-	return agent_runtime.DrainRemoteDelivery(func() []agent_runtime.RemovedV2Event {
-		_ = RevokeAllActive(reasonMCPOff)
+	var flushExpired []func()
+	removed := agent_runtime.DrainRemoteDelivery(func() []agent_runtime.RemovedV2Event {
+		cancelAllTransfers(transferStateRevoked, "MCP is disabled")
+		flushes, _ := revokeActiveLeasesDeferred("", "", reasonMCPOff)
+		flushExpired = flushes
 		return agent_runtime.RemoveAllV2EventsByMethods(mcpMethods()...)
 	})
+	flushDeferredCallbacks(flushExpired)
+	return removed
 }

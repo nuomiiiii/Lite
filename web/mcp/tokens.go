@@ -140,11 +140,6 @@ func compactStrings(values []string) []string {
 	for _, value := range values {
 		value = strings.TrimSpace(value)
 		if value == "" {
-			if _, exists := seen[value]; exists {
-				continue
-			}
-		}
-		if value == "" {
 			continue
 		}
 		if _, exists := seen[value]; exists {

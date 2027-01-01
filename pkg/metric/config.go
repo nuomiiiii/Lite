@@ -1,14 +1,19 @@
 package metric
 
 import (
+	"crypto/x509"
 	"database/sql"
 	"fmt"
+	"net"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Config describes database, pooling, migration, retention, and rollup settings.
@@ -185,8 +190,8 @@ func DefaultConfig(driver Driver, dsn string) Config {
 			CacheSizeKB:           4 * 1024,
 			TempStoreMemory:       true,
 			MMapSizeBytes:         0,
-			WALAutoCheckpoint:     256,
-			JournalSizeLimitBytes: 1024 * 1024,
+			WALAutoCheckpoint:     1000,
+			JournalSizeLimitBytes: 8 * 1024 * 1024,
 		},
 	}
 }
@@ -483,7 +488,12 @@ func (c Config) Validate() error {
 		return fmt.Errorf("%w: dsn is required when db is not supplied", ErrInvalidArgument)
 	}
 	if c.Driver == DriverMySQL && c.DB == nil {
-		if _, err := sanitizeMySQLDSN(c.DSN); err != nil {
+		if _, err := SanitizeMySQLDSN(c.DSN); err != nil {
+			return err
+		}
+	}
+	if c.Driver == DriverPostgreSQL && c.DB == nil {
+		if _, err := SanitizePostgreSQLDSN(c.DSN); err != nil {
 			return err
 		}
 	}
@@ -493,6 +503,14 @@ func (c Config) Validate() error {
 	for _, r := range c.TablePrefix {
 		if !(r == '_' || r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z') {
 			return fmt.Errorf("%w: table prefix must contain only letters, digits, and underscores", ErrInvalidArgument)
+		}
+	}
+	if c.Driver == DriverSQLite {
+		if c.SQLite.WALAutoCheckpoint < 0 {
+			return fmt.Errorf("%w: sqlite wal_autocheckpoint must be >= 0", ErrInvalidArgument)
+		}
+		if c.SQLite.JournalSizeLimitBytes < 0 {
+			return fmt.Errorf("%w: sqlite journal_size_limit must be >= 0", ErrInvalidArgument)
 		}
 	}
 	if err := c.RollupPolicy.Validate(); err != nil {
@@ -551,10 +569,11 @@ func setSQLiteDSNParam(dsn, key, value string) string {
 	return base + "?" + query.Encode()
 }
 
-// sanitizeMySQLDSN parses a MySQL DSN, rejects any attempt to enable
-// AllowAllFiles / allowAllFiles (LOCAL INFILE arbitrary file read), and forces
-// AllowAllFiles=false and AllowOldPasswords=false via FormatDSN().
-func sanitizeMySQLDSN(dsn string) (string, error) {
+// SanitizeMySQLDSN parses a MySQL DSN, rejects AllowAllFiles (LOCAL INFILE),
+// non-TCP networks such as unix(...) sockets, and cloud link-local/metadata
+// hosts, and forces AllowAllFiles=false and AllowOldPasswords=false via
+// FormatDSN().
+func SanitizeMySQLDSN(dsn string) (string, error) {
 	if _, rawQuery, hasQuery := strings.Cut(dsn, "?"); hasQuery {
 		for _, pair := range strings.Split(rawQuery, "&") {
 			if pair == "" {
@@ -582,7 +601,517 @@ func sanitizeMySQLDSN(dsn string) (string, error) {
 			return "", fmt.Errorf("%w: mysql allowAllFiles parameter is not permitted", ErrInvalidArgument)
 		}
 	}
+	switch strings.ToLower(strings.TrimSpace(parsed.Net)) {
+	case "", "tcp", "tcp4", "tcp6":
+	default:
+		return "", fmt.Errorf("%w: mysql network %q is not permitted; only tcp is allowed", ErrInvalidArgument, parsed.Net)
+	}
+	host := extractHostFromAddr(parsed.Addr)
+	if err := validateRemoteMetricHost(host); err != nil {
+		return "", err
+	}
 	parsed.AllowAllFiles = false
 	parsed.AllowOldPasswords = false
 	return parsed.FormatDSN(), nil
+}
+
+// allowedPostgreSQLConnStringKeys is a fail-closed allowlist of safe libpq/pgx
+// parameters accepted in user-supplied PostgreSQL DSNs. File-reading and
+// Kerberos/GSS keys (passfile, servicefile, service, sslcert, sslkey,
+// sslrootcert, sslpassword, sslcrl, sslcrldir, sslkeylogfile, krbsrvname,
+// krbspn, gsslib, gssencmode) are intentionally excluded so pgconn rejects them
+// before any local filesystem access occurs.
+var allowedPostgreSQLConnStringKeys = []string{
+	"host",
+	"hostaddr",
+	"port",
+	"user",
+	"password",
+	"dbname",
+	"database",
+	"sslmode",
+	"ssl",
+	"connect_timeout",
+	"application_name",
+	"fallback_application_name",
+	"target_session_attrs",
+	"timezone",
+	"options",
+	"client_encoding",
+	"statement_cache_capacity",
+	"description_cache_capacity",
+	"default_query_exec_mode",
+	"search_path",
+	"sslnegotiation",
+	"ssl_min_protocol_version",
+	"ssl_max_protocol_version",
+	"sslminprotocolversion",
+	"sslmaxprotocolversion",
+	"min_protocol_version",
+	"max_protocol_version",
+	"sslsni",
+	"keepalives",
+	"keepalives_idle",
+	"keepalives_interval",
+	"keepalives_count",
+	"tcp_user_timeout",
+	"channel_binding",
+}
+
+var allowedPostgreSQLConnStringKeysWithoutHost = func() []string {
+	out := make([]string, 0, len(allowedPostgreSQLConnStringKeys))
+	for _, key := range allowedPostgreSQLConnStringKeys {
+		if key != "host" {
+			out = append(out, key)
+		}
+	}
+	return out
+}()
+
+var (
+	awsIPv6MetadataAddr   = netip.MustParseAddr("fd00:ec2::254")
+	alibabaMetadataAddr   = netip.MustParseAddr("100.100.100.200")
+	ipv4ThisNetworkPrefix = netip.MustParsePrefix("0.0.0.0/8")
+	nat64WellKnownPrefix  = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalUsePrefix   = netip.MustParsePrefix("64:ff9b:1::/48")
+	siitIPv4TransPrefix   = netip.MustParsePrefix("::ffff:0:0:0/96")
+)
+
+// SanitizePostgreSQLDSN validates a PostgreSQL URI or libpq key=value DSN
+// using pgx/pgconn's native ConnStringAllowedKeys allowlist before any local
+// files are read. It rejects non-lowercase URI schemes, fragments, local
+// file/service parameters (allowing only sslrootcert=system), Unix domain
+// sockets, and cloud link-local/metadata hosts.
+func SanitizePostgreSQLDSN(dsn string) (string, error) {
+	trimmed := strings.TrimSpace(dsn)
+	if _, err := parsePostgreSQLConfig(trimmed); err != nil {
+		return "", err
+	}
+	return trimmed, nil
+}
+
+func parsePostgreSQLConfig(dsn string) (*pgx.ConnConfig, error) {
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: postgresql dsn cannot be empty", ErrInvalidArgument)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b == 0 || b == 0x7f || (b < 0x20 && b != '\t' && b != '\n' && b != '\r') {
+			return nil, fmt.Errorf("%w: invalid control character in postgresql dsn", ErrInvalidArgument)
+		}
+	}
+
+	isURI := strings.HasPrefix(trimmed, "postgres://") || strings.HasPrefix(trimmed, "postgresql://")
+	if !isURI {
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+			return nil, fmt.Errorf("%w: postgresql URI scheme must be lowercase", ErrInvalidArgument)
+		}
+	}
+	if isURI && strings.ContainsRune(trimmed, '#') {
+		return nil, fmt.Errorf("%w: URI fragment is not permitted in postgresql dsn", ErrInvalidArgument)
+	}
+
+	opts := pgx.ParseConfigOptions{
+		ParseConfigOptions: pgconn.ParseConfigOptions{
+			ConnStringAllowedKeys: allowedPostgreSQLConnStringKeys,
+		},
+	}
+
+	parseTarget := trimmed
+	useSystemRootCert := false
+	parsed, err := pgx.ParseConfigWithOptions(trimmed, opts)
+	if err != nil {
+		if !strings.Contains(err.Error(), `connection string key "sslrootcert" is not in ConnStringAllowedKeys`) {
+			return nil, fmt.Errorf("%w: invalid postgresql dsn: %v", ErrInvalidArgument, err)
+		}
+		stripped, foundSystem, stripErr := stripPostgreSQLSystemRootCert(trimmed, isURI)
+		if stripErr != nil {
+			return nil, stripErr
+		}
+		if !foundSystem {
+			return nil, fmt.Errorf("%w: postgresql parameter \"sslrootcert\" only permits \"system\"", ErrInvalidArgument)
+		}
+		// Re-parse without "sslrootcert" in ConnStringAllowedKeys so pgconn
+		// itself verifies no disallowed key or secondary sslrootcert survived.
+		if _, err := pgx.ParseConfigWithOptions(stripped, opts); err != nil {
+			return nil, fmt.Errorf("%w: invalid postgresql dsn: %v", ErrInvalidArgument, err)
+		}
+		parsed, err = pgx.ParseConfigWithOptions(appendPostgreSQLSSLModeVerifyFull(stripped, isURI), opts)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid postgresql dsn: %v", ErrInvalidArgument, err)
+		}
+		parseTarget = stripped
+		useSystemRootCert = true
+	}
+
+	noHostOpts := pgconn.ParseConfigOptions{
+		ConnStringAllowedKeys: allowedPostgreSQLConnStringKeysWithoutHost,
+	}
+	if _, noHostErr := pgconn.ParseConfigWithOptions(parseTarget, noHostOpts); noHostErr == nil {
+		return nil, fmt.Errorf("%w: postgresql dsn must specify a tcp host; unix sockets are not permitted", ErrInvalidArgument)
+	}
+
+	if err := validatePostgreSQLHost(parsed.Host); err != nil {
+		return nil, err
+	}
+	for _, fb := range parsed.Fallbacks {
+		if fb == nil {
+			continue
+		}
+		if err := validatePostgreSQLHost(fb.Host); err != nil {
+			return nil, err
+		}
+	}
+	if hostaddr, ok := parsed.RuntimeParams["hostaddr"]; ok {
+		for _, item := range strings.Split(hostaddr, ",") {
+			if err := validatePostgreSQLHost(item); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if useSystemRootCert {
+		if parsed.TLSConfig == nil || parsed.TLSConfig.InsecureSkipVerify {
+			return nil, fmt.Errorf("%w: sslrootcert=system requires verified TLS configuration", ErrInvalidArgument)
+		}
+		roots, err := x509.SystemCertPool()
+		if err != nil {
+			return nil, fmt.Errorf("%w: unable to load system certificate pool: %v", ErrInvalidArgument, err)
+		}
+		parsed.TLSConfig.RootCAs = roots
+		for _, fb := range parsed.Fallbacks {
+			if fb == nil {
+				continue
+			}
+			if fb.TLSConfig == nil || fb.TLSConfig.InsecureSkipVerify {
+				return nil, fmt.Errorf("%w: sslrootcert=system requires verified TLS configuration on all fallback hosts", ErrInvalidArgument)
+			}
+			fb.TLSConfig.RootCAs = roots
+		}
+	}
+
+	return parsed, nil
+}
+
+// pgURIQueryOffset returns the byte index of the '?' starting the URI query
+// string using the same authority/path boundary rules as pgx/v5 v5.14+'s
+// libpq-compatible parseURLSettings (pgconn/parse_url.go): only '/' stops the
+// scan for a '@' userinfo terminator, so a literal '?' inside userinfo is not
+// mistaken for the query delimiter, and '?' inside bracketed IPv6 hosts is
+// skipped until ']'.
+func pgURIQueryOffset(dsn string) int {
+	idx := strings.Index(dsn, "://")
+	if idx < 0 {
+		return -1
+	}
+	rest := dsn[idx+3:]
+	if i := strings.IndexAny(rest, "@/"); i >= 0 && rest[i] == '@' {
+		rest = rest[i+1:]
+	}
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case '[':
+			end := strings.IndexByte(rest[i:], ']')
+			if end < 0 {
+				return -1
+			}
+			i += end
+		case '/':
+			if q := strings.IndexByte(rest[i+1:], '?'); q >= 0 {
+				return len(dsn) - len(rest) + i + 1 + q
+			}
+			return -1
+		case '?':
+			return len(dsn) - len(rest) + i
+		}
+	}
+	return -1
+}
+
+func hasTrailingEmptyKeywordValue(dsn string) bool {
+	const asciiWS = " \t\n\r\v\f"
+	s := strings.TrimLeft(dsn, asciiWS)
+	for len(s) > 0 {
+		eqIdx := strings.IndexByte(s, '=')
+		if eqIdx < 0 {
+			return false
+		}
+		s = strings.TrimLeft(s[eqIdx+1:], asciiWS)
+		if len(s) == 0 {
+			return true
+		}
+		if s[0] == '\'' {
+			s = s[1:]
+			end := 0
+			for ; end < len(s) && s[end] != '\''; end++ {
+				if s[end] == '\\' && end+1 < len(s) {
+					end++
+				}
+			}
+			if end >= len(s) {
+				return false
+			}
+			s = strings.TrimLeft(s[end+1:], asciiWS)
+		} else {
+			end := 0
+			for ; end < len(s) && !strings.ContainsRune(asciiWS, rune(s[end])); end++ {
+				if s[end] == '\\' && end+1 < len(s) {
+					end++
+				}
+			}
+			s = strings.TrimLeft(s[end:], asciiWS)
+		}
+	}
+	return false
+}
+
+func appendPostgreSQLSSLModeVerifyFull(dsn string, isURI bool) string {
+	if isURI {
+		if pgURIQueryOffset(dsn) >= 0 {
+			return dsn + "&sslmode=verify-full"
+		}
+		return dsn + "?sslmode=verify-full"
+	}
+	if hasTrailingEmptyKeywordValue(dsn) {
+		return dsn + "'' sslmode=verify-full"
+	}
+	return dsn + " sslmode=verify-full"
+}
+
+// stripPostgreSQLSystemRootCert removes only exact sslrootcert=system entries
+// so the remaining DSN can be re-validated by pgconn with "sslrootcert"
+// excluded from ConnStringAllowedKeys. Any non-"system" value is rejected.
+func stripPostgreSQLSystemRootCert(dsn string, isURI bool) (string, bool, error) {
+	if isURI {
+		qStart := pgURIQueryOffset(dsn)
+		if qStart < 0 {
+			return "", false, nil
+		}
+		prefix := dsn[:qStart]
+		pairs := strings.Split(dsn[qStart+1:], "&")
+		kept := make([]string, 0, len(pairs))
+		found := false
+		for _, pair := range pairs {
+			rawKey, rawVal, ok := strings.Cut(pair, "=")
+			if !ok {
+				return "", false, fmt.Errorf("%w: invalid postgresql URI query parameter", ErrInvalidArgument)
+			}
+			key, err := url.PathUnescape(strings.Trim(rawKey, " "))
+			if err != nil {
+				return "", false, fmt.Errorf("%w: invalid postgresql URI query key", ErrInvalidArgument)
+			}
+			val, err := url.PathUnescape(strings.Trim(rawVal, " "))
+			if err != nil {
+				return "", false, fmt.Errorf("%w: invalid postgresql URI query value", ErrInvalidArgument)
+			}
+			if key == "sslrootcert" {
+				if val != "system" {
+					return "", false, fmt.Errorf("%w: postgresql parameter \"sslrootcert\" only permits \"system\"", ErrInvalidArgument)
+				}
+				found = true
+				continue
+			}
+			kept = append(kept, pair)
+		}
+		if !found {
+			return "", false, nil
+		}
+		rebuilt := prefix
+		if len(kept) > 0 {
+			rebuilt += "?" + strings.Join(kept, "&")
+		}
+		afterQ := pgURIQueryOffset(rebuilt)
+		if (len(kept) == 0 && afterQ != -1) || (len(kept) > 0 && afterQ != len(prefix)) {
+			return "", false, fmt.Errorf("%w: invalid postgresql URI syntax", ErrInvalidArgument)
+		}
+		return rebuilt, true, nil
+	}
+
+	const asciiWS = " \t\n\r\v\f"
+	var out strings.Builder
+	n, last, found := len(dsn), 0, false
+	s := strings.TrimLeft(dsn, asciiWS)
+	for len(s) > 0 {
+		start := n - len(s)
+		eqIdx := strings.IndexByte(s, '=')
+		if eqIdx < 0 {
+			return "", false, fmt.Errorf("%w: invalid postgresql key=value dsn", ErrInvalidArgument)
+		}
+		key := strings.Trim(s[:eqIdx], asciiWS)
+		s = strings.TrimLeft(s[eqIdx+1:], asciiWS)
+		var valBuf strings.Builder
+		if len(s) > 0 && s[0] == '\'' {
+			s = s[1:]
+			end := 0
+			for ; end < len(s) && s[end] != '\''; end++ {
+				if s[end] == '\\' && end+1 < len(s) {
+					end++
+				}
+				valBuf.WriteByte(s[end])
+			}
+			if end >= len(s) {
+				return "", false, fmt.Errorf("%w: unterminated quoted value in postgresql dsn", ErrInvalidArgument)
+			}
+			s = strings.TrimLeft(s[end+1:], asciiWS)
+		} else {
+			end := 0
+			for ; end < len(s) && !strings.ContainsRune(asciiWS, rune(s[end])); end++ {
+				if s[end] == '\\' {
+					if end+1 == len(s) {
+						return "", false, fmt.Errorf("%w: trailing backslash in postgresql dsn", ErrInvalidArgument)
+					}
+					end++
+				}
+				valBuf.WriteByte(s[end])
+			}
+			s = strings.TrimLeft(s[end:], asciiWS)
+		}
+		if key == "sslrootcert" {
+			if valBuf.String() != "system" {
+				return "", false, fmt.Errorf("%w: postgresql parameter \"sslrootcert\" only permits \"system\"", ErrInvalidArgument)
+			}
+			out.WriteString(dsn[last:start])
+			last = n - len(s)
+			found = true
+		}
+	}
+	if !found {
+		return "", false, nil
+	}
+	out.WriteString(dsn[last:])
+	rebuilt := strings.TrimLeft(out.String(), asciiWS)
+	if strings.HasPrefix(rebuilt, "postgres://") || strings.HasPrefix(rebuilt, "postgresql://") {
+		return "", false, fmt.Errorf("%w: invalid postgresql dsn syntax", ErrInvalidArgument)
+	}
+	return rebuilt, true, nil
+}
+
+func extractHostFromAddr(addr string) string {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(trimmed); err == nil {
+		return host
+	}
+	return strings.Trim(trimmed, "[]")
+}
+
+func isBlockedMetricIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	unmapped := addr.WithZone("").Unmap()
+	if unmapped.IsUnspecified() || unmapped.IsMulticast() ||
+		unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() {
+		return true
+	}
+	if unmapped.Is4() {
+		if ipv4ThisNetworkPrefix.Contains(unmapped) {
+			return true
+		}
+		return unmapped == alibabaMetadataAddr
+	}
+	if nat64LocalUsePrefix.Contains(unmapped) {
+		return true
+	}
+	if nat64WellKnownPrefix.Contains(unmapped) || siitIPv4TransPrefix.Contains(unmapped) {
+		b := unmapped.As16()
+		embedded := netip.AddrFrom4([4]byte(b[12:16]))
+		return isBlockedMetricIP(embedded)
+	}
+	return unmapped == awsIPv6MetadataAddr
+}
+
+func isNonCanonicalNumericIPv4(host string) bool {
+	trimmed := strings.TrimSuffix(strings.TrimSpace(host), ".")
+	if trimmed == "" {
+		return false
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if !isCIntegerLiteral(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func isCIntegerLiteral(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		if len(s) <= 2 {
+			return false
+		}
+		for i := 2; i < len(s); i++ {
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validatePostgreSQLHost(rawHost string) error {
+	host := strings.TrimSpace(rawHost)
+	if host == "" {
+		return fmt.Errorf("%w: postgresql dsn must specify a tcp host; unix sockets are not permitted", ErrInvalidArgument)
+	}
+	if strings.HasPrefix(host, "/") || strings.HasPrefix(host, "@") || strings.ContainsAny(host, `/\`) {
+		return fmt.Errorf("%w: postgresql unix socket host %q is not permitted", ErrInvalidArgument, host)
+	}
+	return validateRemoteMetricHost(host)
+}
+
+func validateRemoteMetricHost(rawHost string) error {
+	host := strings.Trim(strings.TrimSpace(rawHost), "[]")
+	if host == "" {
+		return nil
+	}
+	if strings.HasPrefix(host, "/") || strings.HasPrefix(host, "@") || strings.ContainsAny(host, `/\`) {
+		return fmt.Errorf("%w: unix socket host %q is not permitted", ErrInvalidArgument, host)
+	}
+	lowerHost := strings.TrimSuffix(strings.ToLower(host), ".")
+	if lowerHost == "metadata.google.internal" ||
+		strings.HasSuffix(lowerHost, ".metadata.google.internal") ||
+		lowerHost == "metadata.goog" ||
+		strings.HasSuffix(lowerHost, ".metadata.goog") {
+		return fmt.Errorf("%w: cloud metadata host %q is not permitted", ErrInvalidArgument, host)
+	}
+	addrStr := host
+	if unescaped, err := url.PathUnescape(addrStr); err == nil {
+		addrStr = unescaped
+	}
+	if addr, err := netip.ParseAddr(addrStr); err == nil {
+		if isBlockedMetricIP(addr) {
+			return fmt.Errorf("%w: link-local or cloud metadata IP %q is not permitted", ErrInvalidArgument, host)
+		}
+		return nil
+	}
+	if base, _, hasZone := strings.Cut(addrStr, "%"); hasZone {
+		if addr, err := netip.ParseAddr(base); err == nil {
+			if isBlockedMetricIP(addr) {
+				return fmt.Errorf("%w: link-local or cloud metadata IP %q is not permitted", ErrInvalidArgument, host)
+			}
+			return nil
+		}
+	}
+	if isNonCanonicalNumericIPv4(lowerHost) {
+		return fmt.Errorf("%w: non-canonical numeric IPv4 host %q is not permitted", ErrInvalidArgument, host)
+	}
+	return nil
 }

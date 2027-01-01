@@ -20,7 +20,6 @@ import (
 
 const (
 	updateRootName           = ".lite-update"
-	legacyUpdateRootName     = ".komari-update"
 	candidateName            = "lite-candidate"
 	helperUnitPrefix         = "lite-self-update-"
 	lastResultName           = "last-result.json"

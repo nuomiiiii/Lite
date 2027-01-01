@@ -1,6 +1,7 @@
 package upload
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,12 +20,16 @@ type Result struct {
 
 type Finalizer func(Session) (Result, error)
 type OwnerResolver func(*gin.Context) string
+type InitAuthorizer func(*gin.Context, Purpose) (int, error)
+type MergeObserver func(*gin.Context, Purpose)
 
 type Handler struct {
 	Store        *Store
 	Finalizers   map[Purpose]Finalizer
 	MaxSizes     map[Purpose]int64
 	ResolveOwner OwnerResolver
+	BeforeInit   InitAuthorizer
+	OnMerged     MergeObserver
 }
 
 func NewHandler(store *Store, owner OwnerResolver, finalizers map[Purpose]Finalizer, maxSizes map[Purpose]int64) *Handler {
@@ -33,9 +38,12 @@ func NewHandler(store *Store, owner OwnerResolver, finalizers map[Purpose]Finali
 
 func (h *Handler) Init(c *gin.Context) {
 	var request struct {
-		Purpose  Purpose `json:"purpose" binding:"required"`
-		Size     int64   `json:"size" binding:"required"`
-		Filename string  `json:"filename"`
+		Purpose    Purpose         `json:"purpose" binding:"required"`
+		Size       int64           `json:"size" binding:"required"`
+		Filename   string          `json:"filename"`
+		TwoFaCode  string          `json:"2fa_code"`
+		CeremonyID string          `json:"ceremony_id"`
+		Credential json.RawMessage `json:"credential"`
 	}
 	if err := c.ShouldBindJSON(&request); err != nil {
 		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("invalid request: %v", err))
@@ -44,6 +52,19 @@ func (h *Handler) Init(c *gin.Context) {
 	if _, ok := h.Finalizers[request.Purpose]; !ok {
 		api.RespondError(c, http.StatusBadRequest, "unsupported upload purpose")
 		return
+	}
+	if request.TwoFaCode != "" {
+		c.Set("2fa_code", request.TwoFaCode)
+	}
+	api.SetSensitivePasskey(c, request.CeremonyID, request.Credential)
+	if h.BeforeInit != nil {
+		if status, err := h.BeforeInit(c, request.Purpose); err != nil {
+			if status == 0 {
+				status = http.StatusUnauthorized
+			}
+			api.RespondError(c, status, err.Error())
+			return
+		}
 	}
 	if request.Filename == "" {
 		request.Filename = string(request.Purpose) + ".zip"
@@ -90,16 +111,21 @@ func (h *Handler) Merge(c *gin.Context) {
 		return
 	}
 	owner := h.owner(c)
+	var mergedPurpose Purpose
 	result, err := h.Store.MergeAndFinalize(owner, request.UploadID, func(session Session) (Result, error) {
 		finalize, ok := h.Finalizers[session.Metadata.Purpose]
 		if !ok {
 			return Result{}, errors.New("unsupported upload purpose")
 		}
+		mergedPurpose = session.Metadata.Purpose
 		return finalize(session)
 	})
 	if err != nil {
 		h.respondUploadError(c, err)
 		return
+	}
+	if h.OnMerged != nil && mergedPurpose != "" {
+		h.OnMerged(c, mergedPurpose)
 	}
 	api.RespondSuccessMessage(c, result.Message, result.Data)
 }

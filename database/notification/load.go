@@ -131,7 +131,7 @@ type CurrentLoadAlert struct {
 }
 
 func ListCurrentLoadAlerts(now time.Time) ([]CurrentLoadAlert, error) {
-	return listCurrentLoadAlerts(dbcore.GetDBInstance(), now)
+	return listCurrentLoadAlerts(dbcore.GetReadDBInstance(), now)
 }
 
 func listCurrentLoadAlerts(db *gorm.DB, now time.Time) ([]CurrentLoadAlert, error) {
@@ -231,7 +231,7 @@ func loadAlertStateCurrent(state models.LoadNotificationState, now time.Time) bo
 }
 
 func GetAllLoadNotifications() ([]models.LoadNotification, error) {
-	db := dbcore.GetDBInstance()
+	db := dbcore.GetReadDBInstance()
 	var notifications []models.LoadNotification
 	if err := db.Find(&notifications).Error; err != nil {
 		return nil, err
@@ -240,7 +240,7 @@ func GetAllLoadNotifications() ([]models.LoadNotification, error) {
 }
 
 func ReloadLoadNotificationSchedule() error {
-	db := dbcore.GetDBInstance()
+	db := dbcore.GetReadDBInstance()
 	var loadNotifications []models.LoadNotification
 	if err := db.Find(&loadNotifications).Error; err != nil {
 		return err

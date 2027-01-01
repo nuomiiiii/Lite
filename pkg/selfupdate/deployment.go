@@ -36,17 +36,8 @@ type Capability struct {
 	LastResult          *UpdateResult `json:"last_result,omitempty"`
 }
 
-func firstEnv(keys ...string) string {
-	for _, key := range keys {
-		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
 func DeploymentType() string {
-	switch strings.ToLower(firstEnv("LITE_DEPLOYMENT", "KOMARI_DEPLOYMENT")) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("LITE_DEPLOYMENT"))) {
 	case DeploymentDocker:
 		return DeploymentDocker
 	case DeploymentLinux, "binary":
@@ -278,7 +269,7 @@ func normalizeServiceName(name string) string {
 }
 
 func explicitServiceName() string {
-	return normalizeServiceName(firstEnv("LITE_SERVICE_NAME", "KOMARI_SERVICE_NAME"))
+	return normalizeServiceName(os.Getenv("LITE_SERVICE_NAME"))
 }
 
 var lookupServicePID = serviceMainPID
@@ -335,17 +326,11 @@ func serviceName() string {
 	if name := explicitServiceName(); name != "" {
 		return name
 	}
-	pid := strconv.Itoa(os.Getpid())
-	for _, name := range []string{defaultService, "komari.service"} {
-		if lookupServicePID(name) == pid {
-			return name
-		}
-	}
 	return defaultService
 }
 
 func localHealthURL() (string, error) {
-	listen := firstEnv("LITE_LISTEN", "KOMARI_LISTEN")
+	listen := strings.TrimSpace(os.Getenv("LITE_LISTEN"))
 	if listen == "" {
 		listen = strings.TrimSpace(flags.Listen)
 	}
@@ -395,27 +380,16 @@ func isMountPoint(path string) bool {
 }
 
 func ReadLastResult(executableDir string) (*UpdateResult, error) {
-	var lastErr error
-	for _, name := range []string{updateRootName, legacyUpdateRootName} {
-		content, err := os.ReadFile(filepath.Join(executableDir, name, lastResultName))
-		if err != nil {
-			if os.IsNotExist(err) {
-				lastErr = err
-				continue
-			}
-			return nil, err
-		}
-		var result UpdateResult
-		if err := json.Unmarshal(content, &result); err != nil {
-			return nil, err
-		}
-		if time.Since(result.UpdatedAt) > 7*24*time.Hour {
-			return nil, nil
-		}
-		return &result, nil
+	content, err := os.ReadFile(filepath.Join(executableDir, updateRootName, lastResultName))
+	if err != nil {
+		return nil, err
 	}
-	if lastErr != nil {
-		return nil, lastErr
+	var result UpdateResult
+	if err := json.Unmarshal(content, &result); err != nil {
+		return nil, err
 	}
-	return nil, os.ErrNotExist
+	if time.Since(result.UpdatedAt) > 7*24*time.Hour {
+		return nil, nil
+	}
+	return &result, nil
 }

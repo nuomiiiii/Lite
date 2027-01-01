@@ -94,7 +94,7 @@ func adminGetLogs(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 	if err != nil || pageInt <= 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid page: "+params.Page, nil)
 	}
-	db := dbcore.GetDBInstance()
+	db := dbcore.GetReadDBInstance()
 	logs, total, facets, err := queryAdminLogs(db, adminLogQuery{
 		Limit:  limitInt,
 		Page:   pageInt,
@@ -364,9 +364,10 @@ func adminExec(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 	targets = append(targets, classified.queued...)
 
 	type dispatchOutcome struct {
-		uuid     string
-		queued   bool
-		notified bool
+		uuid         string
+		queued       bool
+		notified     bool
+		flushExpired func()
 	}
 	outcomes := make([]dispatchOutcome, len(targets))
 	delivered := agent_runtime.GuardRemoteDelivery(remote.RemoteManagementEnabled, func() {
@@ -377,8 +378,8 @@ func adminExec(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 		}
 		if workers <= 1 {
 			for i, uuid := range targets {
-				queued, notified := agent_runtime.DispatchV2ExecEvent(uuid, payload)
-				outcomes[i] = dispatchOutcome{uuid: uuid, queued: queued, notified: notified}
+				queued, notified, flushExpired := agent_runtime.DispatchV2ExecEventDeferred(uuid, payload)
+				outcomes[i] = dispatchOutcome{uuid: uuid, queued: queued, notified: notified, flushExpired: flushExpired}
 			}
 			return
 		}
@@ -391,12 +392,17 @@ func adminExec(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 			go func() {
 				defer wg.Done()
 				defer func() { <-sem }()
-				queued, notified := agent_runtime.DispatchV2ExecEvent(uuid, payload)
-				outcomes[i] = dispatchOutcome{uuid: uuid, queued: queued, notified: notified}
+				queued, notified, flushExpired := agent_runtime.DispatchV2ExecEventDeferred(uuid, payload)
+				outcomes[i] = dispatchOutcome{uuid: uuid, queued: queued, notified: notified, flushExpired: flushExpired}
 			}()
 		}
 		wg.Wait()
 	})
+	for _, out := range outcomes {
+		if out.flushExpired != nil {
+			out.flushExpired()
+		}
+	}
 	if delivered {
 		for _, out := range outcomes {
 			if !out.queued {

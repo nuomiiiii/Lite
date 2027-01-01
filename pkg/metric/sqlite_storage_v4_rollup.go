@@ -239,16 +239,18 @@ func (s *Store) createSQLiteV4RollupBlocks(ctx context.Context, tx *sql.Tx) erro
 			bucket_count INTEGER NOT NULL,
 			codec INTEGER NOT NULL,
 			checksum INTEGER NOT NULL,
-			payload BLOB NOT NULL,
+			axis_id INTEGER REFERENCES %s(id),
 			digest_codec INTEGER NOT NULL DEFAULT 0,
 			digest_checksum INTEGER NOT NULL DEFAULT 0,
+			payload BLOB NOT NULL,
 			digest_payload BLOB,
-			axis_id INTEGER REFERENCES %s(id),
 			PRIMARY KEY(series_id, resolution_nano, start_nano),
 			CHECK(end_nano >= start_nano),
 			CHECK(bucket_count > 0)
 		) WITHOUT ROWID`, s.tables.rollupBlocks, s.tables.series, s.tables.rollupAxes),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_rollup_blocks_time_idx ON %s (resolution_nano, start_nano, end_nano)`,
+			s.cfg.TablePrefix, s.tables.rollupBlocks),
+		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_rollup_blocks_series_end_idx ON %s (series_id, resolution_nano, end_nano)`,
 			s.cfg.TablePrefix, s.tables.rollupBlocks),
 	}
 	for _, statement := range statements {
@@ -815,8 +817,31 @@ func (s *Store) visitSQLiteV4Rollups(ctx context.Context, q querier, metricName,
 // requested output buckets. It avoids materializing storedRollup objects and a
 // second full-result sort on the common dashboard/report read path.
 func (s *Store) foldSQLiteV4Rollups(ctx context.Context, q querier, metricName, entityID string, tags map[string]string, resolution, lower, upper int64, groups map[rollupKey]*rollupBucket, outputInterval time.Duration, compression float64, preserveSeries, omitTags bool) error {
+	ctx = withDashboardAxisQueryCache(ctx)
+	var tx *sql.Tx
+	ownedTx := false
+	if existingTx, ok := q.(*sql.Tx); ok {
+		tx = existingTx
+	} else if db, ok := q.(*sql.DB); ok {
+		var err error
+		tx, err = db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		ownedTx = true
+	} else {
+		var err error
+		tx, err = s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		ownedTx = true
+	}
+
 	size := outputInterval.Nanoseconds()
-	series, err := s.sqliteV4MatchingSeries(ctx, q, metricName, entityID, tags)
+	series, err := s.sqliteV4MatchingSeries(ctx, tx, metricName, entityID, tags)
 	if err != nil || len(series) == 0 {
 		return err
 	}
@@ -866,7 +891,7 @@ func (s *Store) foldSQLiteV4Rollups(ctx context.Context, q querier, metricName, 
 		seriesWhere, seriesArgs := sqliteV4SeriesIDClause(batch)
 
 		hotArgs := append(append([]any{}, seriesArgs...), resolution, lower, upper)
-		hotRows, err := q.QueryContext(ctx, fmt.Sprintf(
+		hotRows, err := tx.QueryContext(ctx, fmt.Sprintf(
 			`SELECT series_id, bucket_nano, count, loss_count, sum, sum_sq, min_val, max_val,
 			        first_val, first_ts, last_val, last_ts
 			 FROM %s WHERE series_id IN (%s) AND resolution_nano = ? AND bucket_nano >= ? AND bucket_nano <= ?
@@ -908,9 +933,9 @@ func (s *Store) foldSQLiteV4Rollups(ctx context.Context, q querier, metricName, 
 		}
 
 		blockArgs := append(append([]any{}, seriesArgs...), resolution, lower, upper)
-		blockRows, err := q.QueryContext(ctx, fmt.Sprintf(
+		blockRows, err := tx.QueryContext(ctx, fmt.Sprintf(
 			`SELECT b.series_id, b.start_nano, b.end_nano, b.bucket_count, b.codec, b.checksum, b.payload,
-			        b.axis_id, a.codec, a.checksum, a.payload
+			        b.axis_id, a.codec, a.checksum
 			 FROM %s AS b LEFT JOIN %s AS a ON a.id = b.axis_id
 			 WHERE b.series_id IN (%s) AND b.resolution_nano = ? AND b.end_nano >= ? AND b.start_nano <= ?
 			 ORDER BY b.series_id, b.start_nano`,
@@ -922,60 +947,36 @@ func (s *Store) foldSQLiteV4Rollups(ctx context.Context, q querier, metricName, 
 		for blockRows.Next() {
 			var seriesID, blockStart, blockEnd, checksum int64
 			var count, codec int
-			var payload, axisPayload []byte
+			var payload []byte
 			var axisID, axisCodec, axisChecksum sql.NullInt64
 			if err := blockRows.Scan(
 				&seriesID, &blockStart, &blockEnd, &count, &codec, &checksum, &payload,
-				&axisID, &axisCodec, &axisChecksum, &axisPayload,
+				&axisID, &axisCodec, &axisChecksum,
 			); err != nil {
 				_ = blockRows.Close()
 				return err
 			}
 			item := seriesByID[seriesID]
-			if dashboardQueryCache(ctx) != nil {
-				first, last, err := s.visitSQLiteDashboardRollupBlock(ctx,
-					codec, count, uint32(checksum), payload, axisID, axisCodec, axisChecksum, axisPayload,
-					func(record sqliteV4RollupRecord) error {
-						if record.bucketNano < lower || record.bucketNano > upper {
-							return nil
-						}
-						if _, overridden := hotOverrides[hotKey{seriesID: seriesID, bucket: record.bucketNano}]; overridden {
-							return nil
-						}
-						merge(item, record)
+			first, last, err := s.visitSQLiteDashboardRollupBlockTx(ctx, tx,
+				codec, count, uint32(checksum), payload, axisID, axisCodec, axisChecksum,
+				func(record sqliteV4RollupRecord) error {
+					if record.bucketNano < lower || record.bucketNano > upper {
 						return nil
-					},
-				)
-				if err != nil {
-					_ = blockRows.Close()
-					return fmt.Errorf("metric: decode SQLite V4 dashboard rollup block series=%d start=%d: %w", seriesID, blockStart, err)
-				}
-				if first != blockStart || last != blockEnd {
-					_ = blockRows.Close()
-					return fmt.Errorf("metric: SQLite V4 dashboard rollup block boundary mismatch for series=%d start=%d", seriesID, blockStart)
-				}
-				continue
-			}
-			records, err := s.decodeSQLiteRollupBlockCached(
-				codec, count, uint32(checksum), payload, axisID, axisCodec, axisChecksum, axisPayload,
-				0, 0, nil, false,
+					}
+					if _, overridden := hotOverrides[hotKey{seriesID: seriesID, bucket: record.bucketNano}]; overridden {
+						return nil
+					}
+					merge(item, record)
+					return nil
+				},
 			)
 			if err != nil {
 				_ = blockRows.Close()
 				return fmt.Errorf("metric: decode SQLite V4 rollup block series=%d start=%d: %w", seriesID, blockStart, err)
 			}
-			if len(records) == 0 || records[0].bucketNano != blockStart || records[len(records)-1].bucketNano != blockEnd {
+			if first != blockStart || last != blockEnd {
 				_ = blockRows.Close()
 				return fmt.Errorf("metric: SQLite V4 rollup block boundary mismatch for series=%d start=%d", seriesID, blockStart)
-			}
-			for _, record := range records {
-				if record.bucketNano < lower || record.bucketNano > upper {
-					continue
-				}
-				if _, overridden := hotOverrides[hotKey{seriesID: seriesID, bucket: record.bucketNano}]; overridden {
-					continue
-				}
-				merge(item, record)
 			}
 		}
 		if err := blockRows.Err(); err != nil {
@@ -988,6 +989,9 @@ func (s *Store) foldSQLiteV4Rollups(ctx context.Context, q querier, metricName, 
 		for _, hot := range hotRecords {
 			merge(seriesByID[hot.seriesID], hot.record)
 		}
+	}
+	if ownedTx {
+		return tx.Commit()
 	}
 	return nil
 }
@@ -1071,7 +1075,7 @@ func (s *Store) readSQLiteV4RollupBucketTx(ctx context.Context, tx *sql.Tx, metr
 func (s *Store) sqliteV4SeriesHasRollupBetween(ctx context.Context, q querier, seriesID, lower, upper int64) (bool, error) {
 	var hotExists int
 	if err := q.QueryRowContext(ctx, fmt.Sprintf(
-		`SELECT EXISTS(SELECT 1 FROM %s WHERE series_id = ? AND bucket_nano >= ? AND bucket_nano <= ?)`,
+		`SELECT EXISTS(SELECT 1 FROM %s WHERE series_id = ? AND bucket_nano >= ? AND bucket_nano <= ? LIMIT 1)`,
 		s.tables.rollupValues,
 	), seriesID, lower, upper).Scan(&hotExists); err != nil {
 		return false, err
@@ -1079,10 +1083,25 @@ func (s *Store) sqliteV4SeriesHasRollupBetween(ctx context.Context, q querier, s
 	if hotExists != 0 {
 		return true, nil
 	}
+	var boundaryExists int
+	if err := q.QueryRowContext(ctx, fmt.Sprintf(
+		`SELECT EXISTS(
+			SELECT 1 FROM %s
+			WHERE series_id = ? AND (
+				(start_nano >= ? AND start_nano <= ?) OR
+				(end_nano >= ? AND end_nano <= ?)
+			) LIMIT 1
+		)`, s.tables.rollupBlocks,
+	), seriesID, lower, upper, lower, upper).Scan(&boundaryExists); err != nil {
+		return false, err
+	}
+	if boundaryExists != 0 {
+		return true, nil
+	}
 	rows, err := q.QueryContext(ctx, fmt.Sprintf(
 		`SELECT b.start_nano, b.end_nano, b.bucket_count, b.codec, b.checksum, b.payload,
-		        a.codec, a.checksum, a.payload FROM %s AS b LEFT JOIN %s AS a ON a.id = b.axis_id
-		 WHERE b.series_id = ? AND b.end_nano >= ? AND b.start_nano <= ? ORDER BY b.start_nano`,
+		        b.axis_id, a.codec, a.checksum, a.payload FROM %s AS b LEFT JOIN %s AS a ON a.id = b.axis_id
+		 WHERE b.series_id = ? AND b.start_nano < ? AND b.end_nano > ? ORDER BY b.start_nano`,
 		s.tables.rollupBlocks, s.tables.rollupAxes,
 	), seriesID, lower, upper)
 	if err != nil {
@@ -1093,12 +1112,12 @@ func (s *Store) sqliteV4SeriesHasRollupBetween(ctx context.Context, q querier, s
 		var startNano, endNano, checksum int64
 		var count, codec int
 		var payload, axisPayload []byte
-		var axisCodec, axisChecksum sql.NullInt64
-		if err := rows.Scan(&startNano, &endNano, &count, &codec, &checksum, &payload, &axisCodec, &axisChecksum, &axisPayload); err != nil {
+		var axisID, axisCodec, axisChecksum sql.NullInt64
+		if err := rows.Scan(&startNano, &endNano, &count, &codec, &checksum, &payload, &axisID, &axisCodec, &axisChecksum, &axisPayload); err != nil {
 			return false, err
 		}
-		records, err := decodeSQLiteV4RollupBlockWithAxisReference(
-			codec, count, uint32(checksum), payload, axisCodec, axisChecksum, axisPayload,
+		records, err := s.decodeSQLiteRollupBlockCached(
+			codec, count, uint32(checksum), payload, axisID, axisCodec, axisChecksum, axisPayload,
 			0, 0, nil, false,
 		)
 		if err != nil {
@@ -1124,23 +1143,46 @@ func (s *Store) latestSQLiteV4RollupBefore(ctx context.Context, q querier, metri
 	var latest Point
 	found := false
 	for _, item := range series {
-		var hotValue float64
-		var hotTimestamp int64
-		err := q.QueryRowContext(ctx, fmt.Sprintf(
-			`SELECT last_val, last_ts FROM %s WHERE series_id = ? AND resolution_nano = ? AND last_ts < ?
-			 ORDER BY last_ts DESC LIMIT 1`, s.tables.rollupValues,
-		), item.id, resolution, beforeNano).Scan(&hotValue, &hotTimestamp)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		// Primary key is (series_id, resolution_nano, bucket_nano). Since each
+		// bucket's last_ts lies in [bucket_nano, bucket_nano + resolution),
+		// inspecting at most the 2 newest buckets with bucket_nano < beforeNano
+		// finds the newest bucket with last_ts < beforeNano in O(log N) time.
+		hotRows, err := q.QueryContext(ctx, fmt.Sprintf(
+			`SELECT last_val, last_ts FROM %s WHERE series_id = ? AND resolution_nano = ? AND bucket_nano < ?
+			 ORDER BY bucket_nano DESC LIMIT 2`, s.tables.rollupValues,
+		), item.id, resolution, beforeNano)
+		if err != nil {
 			return Point{}, false, err
 		}
-		if err == nil && (!found || hotTimestamp > latest.Timestamp.UnixNano()) {
+		var hotValue float64
+		var hotTimestamp int64
+		hasHot := false
+		for hotRows.Next() {
+			var v float64
+			var ts int64
+			if err := hotRows.Scan(&v, &ts); err != nil {
+				_ = hotRows.Close()
+				return Point{}, false, err
+			}
+			if ts < beforeNano && (!hasHot || ts > hotTimestamp) {
+				hotValue, hotTimestamp, hasHot = v, ts, true
+			}
+		}
+		if err := hotRows.Err(); err != nil {
+			_ = hotRows.Close()
+			return Point{}, false, err
+		}
+		if err := hotRows.Close(); err != nil {
+			return Point{}, false, err
+		}
+		if hasHot && (!found || hotTimestamp > latest.Timestamp.UnixNano()) {
 			latest = Point{MetricName: metricName, EntityID: entityID, Timestamp: time.Unix(0, hotTimestamp).UTC(), Value: hotValue, Tags: cloneStringMap(item.tags)}
 			found = true
 		}
 
 		rows, err := q.QueryContext(ctx, fmt.Sprintf(
 			`SELECT b.start_nano, b.end_nano, b.bucket_count, b.codec, b.checksum, b.payload,
-			        a.codec, a.checksum, a.payload FROM %s AS b LEFT JOIN %s AS a ON a.id = b.axis_id
+			        b.axis_id, a.codec, a.checksum, a.payload FROM %s AS b LEFT JOIN %s AS a ON a.id = b.axis_id
 			 WHERE b.series_id = ? AND b.resolution_nano = ? AND b.start_nano < ? ORDER BY b.start_nano DESC`,
 			s.tables.rollupBlocks, s.tables.rollupAxes,
 		), item.id, resolution, beforeNano)
@@ -1152,13 +1194,17 @@ func (s *Store) latestSQLiteV4RollupBefore(ctx context.Context, q querier, metri
 			var startNano, endNano, checksum int64
 			var count, codec int
 			var payload, axisPayload []byte
-			var axisCodec, axisChecksum sql.NullInt64
-			if err := rows.Scan(&startNano, &endNano, &count, &codec, &checksum, &payload, &axisCodec, &axisChecksum, &axisPayload); err != nil {
+			var axisID, axisCodec, axisChecksum sql.NullInt64
+			if err := rows.Scan(&startNano, &endNano, &count, &codec, &checksum, &payload, &axisID, &axisCodec, &axisChecksum, &axisPayload); err != nil {
 				_ = rows.Close()
 				return Point{}, false, err
 			}
-			records, err := decodeSQLiteV4RollupBlockWithAxisReference(
-				codec, count, uint32(checksum), payload, axisCodec, axisChecksum, axisPayload,
+			// No record in this block can have last_ts >= endNano + resolution.
+			if found && resolution > 0 && endNano <= math.MaxInt64-resolution && latest.Timestamp.UnixNano() >= endNano+resolution {
+				break
+			}
+			records, err := s.decodeSQLiteRollupBlockCached(
+				codec, count, uint32(checksum), payload, axisID, axisCodec, axisChecksum, axisPayload,
 				0, 0, nil, false,
 			)
 			if err != nil {
@@ -1214,7 +1260,6 @@ func (s *Store) deleteSQLiteV4RollupsTx(ctx context.Context, tx *sql.Tx, filter 
 	var total int64
 	for _, item := range series {
 		type rollupKey struct{ resolution, bucket int64 }
-		deleted := make(map[rollupKey]struct{})
 		args := []any{item.id}
 		where := "series_id = ?"
 		if len(resolutionSet) > 0 {
@@ -1225,75 +1270,9 @@ func (s *Store) deleteSQLiteV4RollupsTx(ctx context.Context, tx *sql.Tx, filter 
 			}
 			where += " AND resolution_nano IN (" + strings.Join(placeholders, ",") + ")"
 		}
-		blockWhere := where
-		blockArgs := append([]any(nil), args...)
-		if beforeNano != nil {
-			blockWhere += " AND start_nano < ?"
-			blockArgs = append(blockArgs, *beforeNano)
-		}
-		blockRows, err := tx.QueryContext(ctx, fmt.Sprintf(
-			`SELECT b.resolution_nano, b.start_nano, b.end_nano, b.bucket_count, b.codec, b.checksum, b.payload,
-			        b.digest_codec, b.digest_checksum, b.digest_payload, a.codec, a.checksum, a.payload
-			 FROM %s AS b LEFT JOIN %s AS a ON a.id = b.axis_id WHERE %s`,
-			s.tables.rollupBlocks, s.tables.rollupAxes, blockWhere,
-		), blockArgs...)
-		if err != nil {
-			return total, err
-		}
-		type block struct {
-			resolution, start, end, checksum, digestChecksum int64
-			count, codec, digestCodec                        int
-			payload, digestPayload                           []byte
-			axisCodec, axisChecksum                          sql.NullInt64
-			axisPayload                                      []byte
-		}
-		var blocks []block
-		for blockRows.Next() {
-			var value block
-			if err := blockRows.Scan(&value.resolution, &value.start, &value.end, &value.count, &value.codec, &value.checksum, &value.payload,
-				&value.digestCodec, &value.digestChecksum, &value.digestPayload, &value.axisCodec, &value.axisChecksum, &value.axisPayload); err != nil {
-				_ = blockRows.Close()
-				return total, err
-			}
-			value.payload = append([]byte(nil), value.payload...)
-			value.digestPayload = append([]byte(nil), value.digestPayload...)
-			value.axisPayload = append([]byte(nil), value.axisPayload...)
-			blocks = append(blocks, value)
-		}
-		if err := blockRows.Err(); err != nil {
-			_ = blockRows.Close()
-			return total, err
-		}
-		if err := blockRows.Close(); err != nil {
-			return total, err
-		}
-		for _, value := range blocks {
-			records, err := decodeSQLiteV4RollupBlockWithAxisReference(
-				value.codec, value.count, uint32(value.checksum), value.payload,
-				value.axisCodec, value.axisChecksum, value.axisPayload,
-				value.digestCodec, uint32(value.digestChecksum), value.digestPayload, true,
-			)
-			if err != nil {
-				return total, err
-			}
-			if len(records) == 0 || records[0].bucketNano != value.start || records[len(records)-1].bucketNano != value.end {
-				return total, fmt.Errorf("metric: SQLite V4 rollup block boundary mismatch for series=%d start=%d", item.id, value.start)
-			}
-			kept := make([]sqliteV4RollupRecord, 0, len(records))
-			for _, record := range records {
-				if beforeNano == nil || record.bucketNano < *beforeNano {
-					deleted[rollupKey{resolution: value.resolution, bucket: record.bucketNano}] = struct{}{}
-				} else {
-					kept = append(kept, record)
-				}
-			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM `+s.tables.rollupBlocks+` WHERE series_id = ? AND resolution_nano = ? AND start_nano = ?`, item.id, value.resolution, value.start); err != nil {
-				return total, err
-			}
-			if err := s.writeSQLiteV4RollupBlocksTx(ctx, tx, item.id, value.resolution, kept); err != nil {
-				return total, err
-			}
-		}
+
+		// Load hot rollup keys to be deleted first so we can bulk-delete
+		// non-overlapping sealed blocks without decompressing them.
 		hotWhere := where
 		hotArgs := append([]any(nil), args...)
 		if beforeNano != nil {
@@ -1304,13 +1283,33 @@ func (s *Store) deleteSQLiteV4RollupsTx(ctx context.Context, tx *sql.Tx, filter 
 		if err != nil {
 			return total, err
 		}
+		hotByRes := make(map[int64]map[int64]struct{})
+		type hotSpan struct{ minB, maxB int64 }
+		hotSpans := make(map[int64]hotSpan)
+		var seriesDeleted int64
 		for hotRows.Next() {
-			var key rollupKey
-			if err := hotRows.Scan(&key.resolution, &key.bucket); err != nil {
+			var res, bucket int64
+			if err := hotRows.Scan(&res, &bucket); err != nil {
 				_ = hotRows.Close()
 				return total, err
 			}
-			deleted[key] = struct{}{}
+			m := hotByRes[res]
+			if m == nil {
+				m = make(map[int64]struct{})
+				hotByRes[res] = m
+				hotSpans[res] = hotSpan{minB: bucket, maxB: bucket}
+			} else {
+				sp := hotSpans[res]
+				if bucket < sp.minB {
+					sp.minB = bucket
+				}
+				if bucket > sp.maxB {
+					sp.maxB = bucket
+				}
+				hotSpans[res] = sp
+			}
+			m[bucket] = struct{}{}
+			seriesDeleted++
 		}
 		if err := hotRows.Err(); err != nil {
 			_ = hotRows.Close()
@@ -1319,10 +1318,177 @@ func (s *Store) deleteSQLiteV4RollupsTx(ctx context.Context, tx *sql.Tx, filter 
 		if err := hotRows.Close(); err != nil {
 			return total, err
 		}
+
+		type wholeBlockMeta struct {
+			resolution, start, end, checksum int64
+			count, codec                     int
+			payload                          []byte
+			axisID, axisCodec, axisChecksum  sql.NullInt64
+			axisPayload                      []byte
+		}
+
+		// 1. Handle whole blocks being deleted (all blocks when beforeNano==nil,
+		// or end_nano < cutoff when beforeNano!=nil).
+		wholeWhere := where
+		wholeArgs := append([]any(nil), args...)
+		if beforeNano != nil {
+			wholeWhere += " AND end_nano < ?"
+			wholeArgs = append(wholeArgs, *beforeNano)
+		}
+		if len(hotByRes) == 0 {
+			var wholeBuckets int64
+			if err := tx.QueryRowContext(ctx,
+				`SELECT COALESCE(SUM(bucket_count), 0) FROM `+s.tables.rollupBlocks+` WHERE `+wholeWhere,
+				wholeArgs...,
+			).Scan(&wholeBuckets); err != nil {
+				return total, err
+			}
+			seriesDeleted += wholeBuckets
+		} else {
+			// Sum bucket_count for blocks that do not overlap hot ranges; only
+			// decode blocks overlapping hot buckets (summary only, no digests).
+			metaRows, err := tx.QueryContext(ctx,
+				`SELECT resolution_nano, start_nano, end_nano, bucket_count FROM `+s.tables.rollupBlocks+` WHERE `+wholeWhere,
+				wholeArgs...,
+			)
+			if err != nil {
+				return total, err
+			}
+			type overlapKey struct{ resolution, start int64 }
+			var overlaps []overlapKey
+			for metaRows.Next() {
+				var res, startB, endB, count int64
+				if err := metaRows.Scan(&res, &startB, &endB, &count); err != nil {
+					_ = metaRows.Close()
+					return total, err
+				}
+				sp, hasHotRes := hotSpans[res]
+				if !hasHotRes || endB < sp.minB || startB > sp.maxB {
+					seriesDeleted += count
+					continue
+				}
+				overlaps = append(overlaps, overlapKey{resolution: res, start: startB})
+			}
+			if err := metaRows.Err(); err != nil {
+				_ = metaRows.Close()
+				return total, err
+			}
+			if err := metaRows.Close(); err != nil {
+				return total, err
+			}
+			for _, ov := range overlaps {
+				var b wholeBlockMeta
+				if err := tx.QueryRowContext(ctx, fmt.Sprintf(
+					`SELECT b.resolution_nano, b.start_nano, b.end_nano, b.bucket_count, b.codec, b.checksum, b.payload,
+					        b.axis_id, a.codec, a.checksum, a.payload
+					 FROM %s AS b LEFT JOIN %s AS a ON a.id = b.axis_id
+					 WHERE b.series_id = ? AND b.resolution_nano = ? AND b.start_nano = ?`,
+					s.tables.rollupBlocks, s.tables.rollupAxes,
+				), item.id, ov.resolution, ov.start).Scan(
+					&b.resolution, &b.start, &b.end, &b.count, &b.codec, &b.checksum, &b.payload,
+					&b.axisID, &b.axisCodec, &b.axisChecksum, &b.axisPayload,
+				); err != nil {
+					return total, err
+				}
+				records, err := s.decodeSQLiteRollupBlockCached(
+					b.codec, b.count, uint32(b.checksum), b.payload,
+					b.axisID, b.axisCodec, b.axisChecksum, b.axisPayload,
+					0, 0, nil, false,
+				)
+				if err != nil {
+					return total, err
+				}
+				hotSet := hotByRes[ov.resolution]
+				for _, rec := range records {
+					if _, dup := hotSet[rec.bucketNano]; !dup {
+						seriesDeleted++
+					}
+				}
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+s.tables.rollupBlocks+` WHERE `+wholeWhere, wholeArgs...); err != nil {
+			return total, err
+		}
+
+		// 2. When deleting before a cutoff, decode & rewrite only straddling
+		// boundary blocks (start_nano < cutoff AND end_nano >= cutoff).
+		if beforeNano != nil {
+			cutoff := *beforeNano
+			boundWhere := where + " AND start_nano < ? AND end_nano >= ?"
+			boundArgs := append(append([]any(nil), args...), cutoff, cutoff)
+			blockRows, err := tx.QueryContext(ctx, fmt.Sprintf(
+				`SELECT b.resolution_nano, b.start_nano, b.end_nano, b.bucket_count, b.codec, b.checksum, b.payload,
+				        b.digest_codec, b.digest_checksum, b.digest_payload, a.codec, a.checksum, a.payload
+				 FROM %s AS b LEFT JOIN %s AS a ON a.id = b.axis_id WHERE %s`,
+				s.tables.rollupBlocks, s.tables.rollupAxes, boundWhere,
+			), boundArgs...)
+			if err != nil {
+				return total, err
+			}
+			type block struct {
+				resolution, start, end, checksum, digestChecksum int64
+				count, codec, digestCodec                        int
+				payload, digestPayload                           []byte
+				axisCodec, axisChecksum                          sql.NullInt64
+				axisPayload                                      []byte
+			}
+			var blocks []block
+			for blockRows.Next() {
+				var value block
+				if err := blockRows.Scan(&value.resolution, &value.start, &value.end, &value.count, &value.codec, &value.checksum, &value.payload,
+					&value.digestCodec, &value.digestChecksum, &value.digestPayload, &value.axisCodec, &value.axisChecksum, &value.axisPayload); err != nil {
+					_ = blockRows.Close()
+					return total, err
+				}
+				value.payload = append([]byte(nil), value.payload...)
+				value.digestPayload = append([]byte(nil), value.digestPayload...)
+				value.axisPayload = append([]byte(nil), value.axisPayload...)
+				blocks = append(blocks, value)
+			}
+			if err := blockRows.Err(); err != nil {
+				_ = blockRows.Close()
+				return total, err
+			}
+			if err := blockRows.Close(); err != nil {
+				return total, err
+			}
+			for _, value := range blocks {
+				records, err := decodeSQLiteV4RollupBlockWithAxisReference(
+					value.codec, value.count, uint32(value.checksum), value.payload,
+					value.axisCodec, value.axisChecksum, value.axisPayload,
+					value.digestCodec, uint32(value.digestChecksum), value.digestPayload, true,
+				)
+				if err != nil {
+					return total, err
+				}
+				if len(records) == 0 || records[0].bucketNano != value.start || records[len(records)-1].bucketNano != value.end {
+					return total, fmt.Errorf("metric: SQLite V4 rollup block boundary mismatch for series=%d start=%d", item.id, value.start)
+				}
+				hotSet := hotByRes[value.resolution]
+				kept := make([]sqliteV4RollupRecord, 0, len(records))
+				for _, record := range records {
+					if record.bucketNano < cutoff {
+						if _, dup := hotSet[record.bucketNano]; !dup {
+							seriesDeleted++
+						}
+					} else {
+						kept = append(kept, record)
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM `+s.tables.rollupBlocks+` WHERE series_id = ? AND resolution_nano = ? AND start_nano = ?`, item.id, value.resolution, value.start); err != nil {
+					return total, err
+				}
+				if err := s.writeSQLiteV4RollupBlocksTx(ctx, tx, item.id, value.resolution, kept); err != nil {
+					return total, err
+				}
+			}
+		}
+
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+s.tables.rollupValues+` WHERE `+hotWhere, hotArgs...); err != nil {
 			return total, err
 		}
-		total += int64(len(deleted))
+		_ = rollupKey{}
+		total += seriesDeleted
 	}
 	return total, nil
 }
@@ -1360,7 +1526,11 @@ func (s *Store) sealSQLiteV4RollupSeriesTx(ctx context.Context, tx *sql.Tx, seri
 		_ = rows.Close()
 		for _, resolution := range resolutions {
 			var maxEnd sql.NullInt64
-			if err := tx.QueryRowContext(ctx, `SELECT MAX(end_nano) FROM `+s.tables.rollupBlocks+` WHERE series_id = ? AND resolution_nano = ?`, item.id, resolution).Scan(&maxEnd); err != nil {
+			err := tx.QueryRowContext(ctx,
+				`SELECT end_nano FROM `+s.tables.rollupBlocks+` WHERE series_id = ? AND resolution_nano = ? ORDER BY start_nano DESC LIMIT 1`,
+				item.id, resolution,
+			).Scan(&maxEnd)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
 			if maxEnd.Valid {

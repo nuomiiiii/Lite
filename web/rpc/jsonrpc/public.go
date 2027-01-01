@@ -8,8 +8,6 @@ import (
 
 	"github.com/nuomiiiii/lite/database"
 	"github.com/nuomiiiii/lite/database/clients"
-	"github.com/nuomiiiii/lite/database/dbcore"
-	"github.com/nuomiiiii/lite/database/metricstore"
 	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/database/records"
 	"github.com/nuomiiiii/lite/database/tasks"
@@ -130,8 +128,14 @@ func publicGetClientRecentRecords(ctx context.Context, req *rpc.JsonRpcRequest) 
 	if params.UUID == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", nil)
 	}
-	if !isLoginFromCtx(ctx) && isHiddenClient(params.UUID) {
-		return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", nil) // 防止未登录获取隐藏客户端
+	if !isLoginFromCtx(ctx) {
+		hiddenMap, err := loadHiddenClientSet()
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to verify client visibility", nil)
+		}
+		if hiddenMap[params.UUID] {
+			return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", nil) // 防止未登录获取隐藏客户端
+		}
 	}
 	reports := agent_runtime.GetRecentReports(params.UUID)
 	if usage, ok := calibratedUsageForClient(ctx, params.UUID); ok && len(reports) > 0 {
@@ -145,17 +149,32 @@ func publicGetClientRecentRecords(ctx context.Context, req *rpc.JsonRpcRequest) 
 	return reports, nil
 }
 
-// isHiddenClient 查询指定 uuid 是否为隐藏节点。
-func isHiddenClient(uuid string) bool {
-	var hiddenClients []models.Client
-	db := dbcore.GetDBInstance()
-	_ = db.Select("uuid").Where("hidden = ?", true).Find(&hiddenClients).Error
-	for _, cli := range hiddenClients {
-		if cli.UUID == uuid {
-			return true
+// loadHiddenClientSet 查询所有隐藏节点 UUID 集合，DB 错误向上透传以便 fail-closed。
+func loadHiddenClientSet() (map[string]bool, error) {
+	cinfo, err := clients.GetAllClientBasicInfo()
+	if err != nil {
+		return nil, err
+	}
+	hiddenMap := make(map[string]bool)
+	for _, cli := range cinfo {
+		if cli.Hidden {
+			hiddenMap[cli.UUID] = true
 		}
 	}
-	return false
+	return hiddenMap, nil
+}
+
+func filterVisibleClientUUIDs(uuids []string, hiddenMap map[string]bool) []string {
+	if len(uuids) == 0 || len(hiddenMap) == 0 {
+		return uuids
+	}
+	filtered := make([]string, 0, len(uuids))
+	for _, id := range uuids {
+		if !hiddenMap[id] {
+			filtered = append(filtered, id)
+		}
+	}
+	return filtered
 }
 
 func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -166,8 +185,14 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 	}
 	req.BindParams(&params)
 	isLogin := isLoginFromCtx(ctx)
-	if !isLogin && params.UUID != "" && isHiddenClient(params.UUID) {
-		return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", nil)
+	if !isLogin && params.UUID != "" {
+		hiddenMap, err := loadHiddenClientSet()
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to verify client visibility", nil)
+		}
+		if hiddenMap[params.UUID] {
+			return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", nil)
+		}
 	}
 	if params.UUID == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", nil)
@@ -177,8 +202,11 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 		hours = "4"
 	}
 	hoursInt, err := strconv.Atoi(hours)
-	if err != nil {
+	if err != nil || hoursInt <= 0 {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid hours parameter", nil)
+	}
+	if !isLogin && hoursInt > 90*24 {
+		hoursInt = 90 * 24
 	}
 	validLoadTypes := map[string]bool{
 		"cpu": true, "gpu": true, "ram": true, "swap": true,
@@ -240,7 +268,16 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 	return response, nil
 }
 
-func publicGetPublicPingTasks(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+func publicGetPublicPingTasks(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	isLogin := isLoginFromCtx(ctx)
+	var hiddenMap map[string]bool
+	if !isLogin {
+		var err error
+		hiddenMap, err = loadHiddenClientSet()
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to verify client visibility", nil)
+		}
+	}
 	pingTasks, err := tasks.GetAllPingTasks()
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
@@ -256,10 +293,14 @@ func publicGetPublicPingTasks(_ context.Context, _ *rpc.JsonRpcRequest) (any, *r
 	}
 	out := make([]publicPingTask, len(pingTasks))
 	for i, task := range pingTasks {
+		clientsList := task.Clients
+		if !isLogin {
+			clientsList = filterVisibleClientUUIDs(clientsList, hiddenMap)
+		}
 		out[i] = publicPingTask{
 			Id:        task.Id,
 			Name:      task.Name,
-			Clients:   task.Clients,
+			Clients:   clientsList,
 			DefaultOn: task.DefaultOn,
 			Type:      task.Type,
 			Interval:  task.Interval,
@@ -329,8 +370,6 @@ func filterPublicRecordsByLoadType(recs []models.Record, loadType string) []map[
 	return out
 }
 
-// PUBLIC_PING_RECORDS_PLACEHOLDER
-
 func publicGetPingRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var params struct {
 		UUID   string `json:"uuid"`
@@ -366,11 +405,10 @@ func publicGetPingRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 	response := &resp{Count: 0, Records: []recordsResp{}}
 
 	if !isLogin {
-		var hiddenClients []models.Client
-		db := dbcore.GetDBInstance()
-		_ = db.Select("uuid").Where("hidden = ?", true).Find(&hiddenClients).Error
-		for _, cli := range hiddenClients {
-			hiddenMap[cli.UUID] = true
+		var err error
+		hiddenMap, err = loadHiddenClientSet()
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to verify client visibility", nil)
 		}
 		if params.UUID != "" && hiddenMap[params.UUID] {
 			return response, nil // 对尝试获取隐藏 uuid 返回空
@@ -382,8 +420,11 @@ func publicGetPingRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		hours = "4"
 	}
 	hoursInt, err := strconv.Atoi(hours)
-	if err != nil {
+	if err != nil || hoursInt <= 0 {
 		hoursInt = 4
+	}
+	if !isLogin && hoursInt > 90*24 {
+		hoursInt = 90 * 24
 	}
 	endTime := time.Now().UTC()
 	startTime := endTime.Add(-time.Duration(hoursInt) * time.Hour)
@@ -405,9 +446,20 @@ func publicGetPingRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch ping tasks: "+err.Error(), nil)
 	}
 	recs = filterPingRecordsByCurrentAssignments(recs, pingTasksByStringID(pingTasks))
+	if !isLogin && len(hiddenMap) > 0 {
+		visibleRecs := make([]models.PingRecord, 0, len(recs))
+		for _, r := range recs {
+			if r.Client != "" && hiddenMap[r.Client] {
+				continue
+			}
+			visibleRecs = append(visibleRecs, r)
+		}
+		recs = visibleRecs
+	}
 
 	clientStats := make(map[string]struct {
 		total, loss int
+		hasValid    bool
 		min, max    float64
 	})
 	for _, r := range recs {
@@ -420,8 +472,9 @@ func publicGetPingRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		if r.Value < 0 {
 			stats.loss++
 		} else {
-			if stats.min == 0 || r.Value < stats.min {
+			if !stats.hasValid || r.Value < stats.min {
 				stats.min = r.Value
+				stats.hasValid = true
 			}
 			if r.Value > stats.max {
 				stats.max = r.Value
@@ -454,44 +507,18 @@ func publicGetPingRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 			if params.UUID != "" && !t.AppliesToClient(params.UUID) {
 				continue
 			}
-			totalCount, lossCount, validCount := 0, 0, 0
-			minLatency, maxLatency, sumLatency := 0.0, 0.0, 0.0
-			for _, r := range recs {
-				if r.TaskId != t.Id {
-					continue
-				}
-				if params.UUID != "" && r.Client != params.UUID {
-					continue
-				}
-				totalCount++
-				if r.Value < 0 {
-					lossCount++
-				} else {
-					validCount++
-					sumLatency += r.Value
-					if minLatency == 0 || r.Value < minLatency {
-						minLatency = r.Value
-					}
-					if r.Value > maxLatency {
-						maxLatency = r.Value
-					}
-				}
-			}
-			lossRate := float64(0)
-			if totalCount > 0 {
-				lossRate = float64(lossCount) / float64(totalCount) * 100
-			}
-			avgLatency := 0.0
-			if validCount > 0 {
-				avgLatency = metricstore.RoundLatencyMS(sumLatency / float64(validCount))
-			}
+			summary := summarizePingRecords(recs, t.Id, params.UUID, false)
 			taskInfo := map[string]any{
 				"id": t.Id, "name": t.Name, "type": t.Type, "interval": t.Interval,
-				"default_on": t.DefaultOn, "loss": lossRate, "min": metricstore.RoundLatencyMS(minLatency),
-				"max": metricstore.RoundLatencyMS(maxLatency), "avg": avgLatency, "total": totalCount,
+				"default_on": t.DefaultOn, "loss": summary.Loss, "min": summary.Min,
+				"max": summary.Max, "avg": summary.Avg, "total": summary.Total,
 			}
 			if params.UUID == "" && taskId != -1 {
-				taskInfo["clients"] = t.Clients
+				if !isLogin {
+					taskInfo["clients"] = filterVisibleClientUUIDs(t.Clients, hiddenMap)
+				} else {
+					taskInfo["clients"] = t.Clients
+				}
 			}
 			tasksList = append(tasksList, taskInfo)
 		}

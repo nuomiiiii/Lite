@@ -58,14 +58,28 @@ var (
 	lastOutputCompact time.Time
 )
 
+func validateMCPTerminalLease(leaseID, userUUID, nodeUUID string) bool {
+	lease, flushes, err := loadLiveLeaseDeferred(leaseID, time.Now().UTC())
+	if len(flushes) > 0 {
+		// mcpTerminalAuthorizationValid may run inside agent.GuardRemoteDelivery,
+		// so flush expired-event persistence asynchronously rather than under
+		// remoteDeliveryMu.
+		go flushDeferredCallbacks(flushes)
+	}
+	return err == nil && lease.OwnerUserUUID == userUUID && leaseContainsNode(lease, nodeUUID)
+}
+
 func init() {
-	remote.SetMCPTerminalLeaseValidator(func(leaseID, userUUID, nodeUUID string) bool {
-		lease, err := loadLiveLease(leaseID, time.Now().UTC())
-		return err == nil && lease.OwnerUserUUID == userUUID && leaseContainsNode(lease, nodeUUID)
-	})
+	remote.SetMCPTerminalLeaseValidator(validateMCPTerminalLease)
 	accounts.AddUserSecurityListener(RevokeUser)
 	remotectl.AddRevokeAllListener(func() {
-		_ = revokeActiveLeases("", "", reasonRemoteOff)
+		cancelAllTransfers(transferStateRevoked, "remote management disabled")
+		flushes, _ := revokeActiveLeasesDeferred("", "", reasonRemoteOff)
+		if len(flushes) > 0 {
+			// remotectl.RevokeAll runs inside agent.DrainRemoteDelivery, so flush
+			// expired-event persistence asynchronously rather than under remoteDeliveryMu.
+			go flushDeferredCallbacks(flushes)
+		}
 	})
 	remotectl.AddRevokeLoginListener(func(loginSession string) {
 		_ = revokeActiveLeases("", accounts.SessionLookupKey(loginSession), reasonLoginRevoked)
@@ -73,7 +87,13 @@ func init() {
 }
 
 func InvalidateActiveLeases() error {
-	return errors.Join(normalizeLongTermFlags(database()), revokeActiveLeases("", "", reasonRestart))
+	// Transfer sessions and their temporary files do not survive a restart,
+	// even for grants that remain active. A remote commit may have occurred.
+	db := database()
+	interrupted := db.Model(&models.MCPOperation{}).
+		Where("tool_name IN ? AND finished_at IS NULL AND state IN ?", []string{"file.transfer.upload", "file.transfer.download"}, []string{opAccepted, opRunning, opCancelRequested}).
+		Updates(map[string]any{"state": opUnknown, "finished_at": time.Now().UTC(), "exit_code": -1, "output": "file transfer interrupted by server restart"})
+	return errors.Join(interrupted.Error, normalizeLongTermFlags(db), revokeActiveLeases("", "", reasonRestart))
 }
 
 func RevokeUser(userUUID string) {
@@ -88,6 +108,12 @@ func RevokeAllActive(reason string) error {
 }
 
 func revokeActiveLeases(userUUID, loginHash, reason string) error {
+	flushes, err := revokeActiveLeasesDeferred(userUUID, loginHash, reason)
+	flushDeferredCallbacks(flushes)
+	return err
+}
+
+func revokeActiveLeasesDeferred(userUUID, loginHash, reason string) ([]func(), error) {
 	db := database()
 	now := time.Now().UTC()
 	query := db.Model(&models.MCPLease{}).Where("status = ? AND revoked_at IS NULL", statusActive)
@@ -102,31 +128,33 @@ func revokeActiveLeases(userUUID, loginHash, reason string) error {
 	}
 	var leases []models.MCPLease
 	if err := query.Find(&leases).Error; err != nil {
-		return err
+		return nil, err
 	}
 	if len(leases) == 0 {
-		return nil
+		return nil, nil
 	}
 	ids := make([]string, 0, len(leases))
 	families := make([]string, 0, len(leases))
+	var flushes []func()
 	for _, lease := range leases {
 		ids = append(ids, lease.ID)
 		families = append(families, lease.TokenFamilyID)
 		remote.CloseMCPLeaseSessions(lease.ID)
-		cancelLeaseOperations(lease.ID)
+		flushes = append(flushes, cancelLeaseOperationsDeferred(lease.ID)...)
 	}
 	if err := db.Model(&models.MCPLease{}).Where("id IN ?", ids).Updates(map[string]any{
 		"status":            statusRevoked,
 		"revoked_at":        now,
 		"revocation_reason": reason,
 	}).Error; err != nil {
-		return err
+		return flushes, err
 	}
 	_ = compactLeaseOperationOutputs(db, ids...)
-	return db.Model(&models.MCPToken{}).Where("family_id IN ?", families).Updates(map[string]any{
+	err := db.Model(&models.MCPToken{}).Where("family_id IN ?", families).Updates(map[string]any{
 		"used":       true,
 		"expires_at": now,
 	}).Error
+	return flushes, err
 }
 
 func parseTargetUUIDs(raw string) []string {
@@ -149,12 +177,18 @@ func leaseLive(lease models.MCPLease, now time.Time) bool {
 }
 
 func loadLiveLease(id string, now time.Time) (models.MCPLease, error) {
+	lease, flushes, err := loadLiveLeaseDeferred(id, now)
+	flushDeferredCallbacks(flushes)
+	return lease, err
+}
+
+func loadLiveLeaseDeferred(id string, now time.Time) (models.MCPLease, []func(), error) {
 	var lease models.MCPLease
 	if err := database().Where("id = ?", id).First(&lease).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return models.MCPLease{}, ErrLeaseInactive
+			return models.MCPLease{}, nil, ErrLeaseInactive
 		}
-		return models.MCPLease{}, err
+		return models.MCPLease{}, nil, err
 	}
 	if !leaseLive(lease, now) {
 		if lease.Status == statusActive && !lease.ExpiresAt.After(now) {
@@ -164,22 +198,22 @@ func loadLiveLease(id string, now time.Time) (models.MCPLease, error) {
 			}).Error
 			_ = compactLeaseOperationOutputs(database(), lease.ID)
 		}
-		return models.MCPLease{}, ErrLeaseInactive
+		return models.MCPLease{}, nil, ErrLeaseInactive
 	}
 	if lease.LongTerm {
 		exists, err := longTermOwnerLookup(lease.OwnerUserUUID)
 		if err != nil {
-			return models.MCPLease{}, err
+			return models.MCPLease{}, nil, err
 		}
 		if !exists {
-			_ = revokeActiveLeases(lease.OwnerUserUUID, "", reasonUserSecurity)
-			return models.MCPLease{}, ErrLeaseInactive
+			flushes, _ := revokeActiveLeasesDeferred(lease.OwnerUserUUID, "", reasonUserSecurity)
+			return models.MCPLease{}, flushes, ErrLeaseInactive
 		}
 	} else if !accounts.SessionStillValid(lease.OwnerUserUUID, lease.OwnerLoginSessionHash) {
-		_ = revokeActiveLeases(lease.OwnerUserUUID, lease.OwnerLoginSessionHash, reasonLoginRevoked)
-		return models.MCPLease{}, ErrLeaseInactive
+		flushes, _ := revokeActiveLeasesDeferred(lease.OwnerUserUUID, lease.OwnerLoginSessionHash, reasonLoginRevoked)
+		return models.MCPLease{}, flushes, ErrLeaseInactive
 	}
-	return lease, nil
+	return lease, nil, nil
 }
 
 func leaseContainsNode(lease models.MCPLease, uuid string) bool {
@@ -202,9 +236,15 @@ func agentSupportsMCP(client models.Client) bool {
 	return client.RemoteControlEnabled && client.MCPFull && client.MCPFullVersion >= v2.MCPFullVersion
 }
 
+func agentSupportsMCPTransfer(client models.Client) bool {
+	return agentSupportsMCP(client) && client.MCPFullVersion >= v2.MCPFileTransferVersion
+}
+
 func countActiveLeases(userUUID string) (global int, user int, err error) {
-	db := database()
-	now := time.Now().UTC()
+	return countActiveLeasesTx(database(), userUUID, time.Now().UTC())
+}
+
+func countActiveLeasesTx(db *gorm.DB, userUUID string, now time.Time) (global int, user int, err error) {
 	var globalCount int64
 	if err = db.Model(&models.MCPLease{}).
 		Where("status = ? AND expires_at > ? AND revoked_at IS NULL", statusActive, now).
@@ -317,16 +357,31 @@ func purgeInactiveHistory(db *gorm.DB, now time.Time) (int, error) {
 			return 0, err
 		}
 	}
-	if err := db.Where("status = ?", statusDenied).Delete(&models.MCPAuthorizationRequest{}).Error; err != nil {
+	if err := db.Where("status = ? OR (status = ? AND expires_at <= ?)", statusDenied, statusPending, now).Delete(&models.MCPAuthorizationRequest{}).Error; err != nil {
 		return 0, err
 	}
+	_ = pruneUnusedMCPClients(db, now)
 	if err := compactStaleOperationOutputs(db, now); err != nil {
 		return len(ids), err
 	}
 	return len(ids), nil
 }
 
+var errAuthorizationRequestNotFound = errors.New("authorization request not found")
+
 func recordDeniedAuthorization(db *gorm.DB, req models.MCPAuthorizationRequest, ownerUUID, loginHash string, now time.Time) (models.MCPLease, error) {
+	claim := db.Model(&models.MCPAuthorizationRequest{}).
+		Where("id = ? AND status = ? AND expires_at > ?", req.ID, statusPending, now).
+		Updates(map[string]any{
+			"status":          statusDenied,
+			"owner_user_uuid": ownerUUID,
+		})
+	if claim.Error != nil {
+		return models.MCPLease{}, claim.Error
+	}
+	if claim.RowsAffected == 0 {
+		return models.MCPLease{}, errAuthorizationRequestNotFound
+	}
 	leaseID, err := newID("ls_")
 	if err != nil {
 		return models.MCPLease{}, err
@@ -353,12 +408,6 @@ func recordDeniedAuthorization(db *gorm.DB, req models.MCPAuthorizationRequest, 
 	}
 	if err := db.Create(&lease).Error; err != nil {
 		return models.MCPLease{}, err
-	}
-	if err := db.Model(&req).Updates(map[string]any{
-		"status":          statusDenied,
-		"owner_user_uuid": ownerUUID,
-	}).Error; err != nil {
-		return lease, err
 	}
 	return lease, nil
 }
@@ -408,17 +457,49 @@ func cleanupHistory(db *gorm.DB, now time.Time) error {
 	return pruneUnusedMCPClients(db, now)
 }
 
-func pruneUnusedMCPClients(db *gorm.DB, now time.Time) error {
-	if !db.Migrator().HasTable(&models.MCPClient{}) {
+func deleteUnusedMCPClients(db *gorm.DB, now time.Time, createdBefore *time.Time, limit int) error {
+	if db == nil || !db.Migrator().HasTable(&models.MCPClient{}) {
 		return nil
 	}
-	stale := now.Add(-24 * time.Hour)
-	return db.Exec(`
-		DELETE FROM mcp_clients
-		WHERE created_at < ?
-		AND NOT EXISTS (SELECT 1 FROM mcp_leases WHERE mcp_leases.o_auth_client_id = mcp_clients.client_id)
+	query := `
+		SELECT client_id FROM mcp_clients
+		WHERE NOT EXISTS (SELECT 1 FROM mcp_leases WHERE mcp_leases.o_auth_client_id = mcp_clients.client_id)
 		AND NOT EXISTS (SELECT 1 FROM mcp_tokens WHERE mcp_tokens.client_id = mcp_clients.client_id)
-	`, stale).Error
+		AND NOT EXISTS (
+			SELECT 1 FROM mcp_authorization_requests
+			WHERE mcp_authorization_requests.client_id = mcp_clients.client_id
+			AND mcp_authorization_requests.status = ?
+			AND mcp_authorization_requests.expires_at > ?
+			AND mcp_authorization_requests.code_challenge != ''
+		)`
+	args := []any{statusPending, now}
+	if createdBefore != nil {
+		query += "\n\t\tAND created_at < ?"
+		args = append(args, *createdBefore)
+	}
+	if limit > 0 {
+		query += "\n\t\tORDER BY created_at ASC\n\t\tLIMIT ?"
+		args = append(args, limit)
+	}
+	var ids []string
+	if err := db.Raw(query, args...).Scan(&ids).Error; err != nil || len(ids) == 0 {
+		return err
+	}
+	_ = db.Where("client_id IN ? AND status = ? AND (code_challenge = '' OR expires_at <= ?)", ids, statusPending, now).
+		Delete(&models.MCPAuthorizationRequest{}).Error
+	return db.Where("client_id IN ?", ids).Delete(&models.MCPClient{}).Error
+}
+
+func pruneUnusedMCPClients(db *gorm.DB, now time.Time) error {
+	stale := now.Add(-30 * time.Minute)
+	return deleteUnusedMCPClients(db, now, &stale, 0)
+}
+
+func evictOldestUnusedMCPClients(db *gorm.DB, now time.Time, count int) error {
+	if count <= 0 {
+		return nil
+	}
+	return deleteUnusedMCPClients(db, now, nil, count)
 }
 
 func unusedMCPClientCount() int64 {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -53,14 +54,16 @@ func CreateSession(c *gin.Context) {
 		return
 	}
 	var request struct {
-		UUID   string `json:"uuid" binding:"required"`
-		Grant  string `json:"grant"`
-		PageID string `json:"page_id"`
+		UUID     string `json:"uuid" binding:"required"`
+		Grant    string `json:"grant"`
+		PageID   string `json:"page_id"`
+		StartDir string `json:"start_dir"`
 	}
 	if err := c.ShouldBindJSON(&request); err != nil {
 		api.RespondError(c, http.StatusBadRequest, "Client UUID is required")
 		return
 	}
+	startDir := sanitizeRemoteStartDir(request.StartDir)
 	if request.Grant == "" {
 		respondGrantError(c, remotectl.ErrGrantRequired)
 		return
@@ -97,6 +100,7 @@ func CreateSession(c *gin.Context) {
 		RequesterIP:   c.ClientIP(),
 		BrowserTicket: utils.GenerateRandomString(32),
 		AgentTicket:   utils.GenerateRandomString(32),
+		StartDir:      startDir,
 		CreatedAt:     now,
 		ExpiresAt:     now.Add(pendingSessionTTL),
 		LastActivity:  now,
@@ -267,7 +271,7 @@ func ConnectBrowser(c *gin.Context) {
 	agentTicket := session.pendingAgentTicket()
 	_ = conn.SetReadDeadline(time.Time{})
 	_ = conn.WriteJSON(gin.H{"type": "remote.status", "status": "waiting"})
-	params := v2.RemoteRequestParams{RequestID: session.ID, Ticket: agentTicket}
+	params := v2.RemoteRequestParams{RequestID: session.ID, Ticket: agentTicket, StartDir: session.StartDir}
 	if err := dispatchRemoteRequest(session.UUID, params); err != nil {
 		_ = conn.WriteJSON(gin.H{"type": "remote.error", "message": err.Error()})
 		deleteSession(session.ID)
@@ -276,30 +280,34 @@ func ConnectBrowser(c *gin.Context) {
 
 func dispatchRemoteRequest(uuid string, params v2.RemoteRequestParams) error {
 	var dispatchErr error
+	var flushExpired func()
 	accepted := agent_runtime.GuardRemoteDelivery(RemoteManagementEnabled, func() {
-		dispatchErr = enqueueOrSendRemoteRequest(uuid, params)
+		dispatchErr, flushExpired = enqueueOrSendRemoteRequest(uuid, params)
 	})
+	if flushExpired != nil {
+		flushExpired()
+	}
 	if !accepted {
 		return errRemoteManagementDisabled
 	}
 	return dispatchErr
 }
 
-func enqueueOrSendRemoteRequest(uuid string, params v2.RemoteRequestParams) error {
+func enqueueOrSendRemoteRequest(uuid string, params v2.RemoteRequestParams) (error, func()) {
 	if conn := agent_runtime.GetConnectedClient(uuid); conn != nil {
 		payload := v2.Request{JSONRPC: v2.Version, Method: v2.MethodAgentRemote, Params: params}
 		if conn.WriteJSON(payload) == nil {
-			return nil
+			return nil, nil
 		}
 	}
 	if !agent_runtime.IsAgentOnline(uuid) {
-		return errRemoteClientOffline
+		return errRemoteClientOffline, nil
 	}
-	event := agent_runtime.EnqueueV2Event(uuid, v2.MethodAgentRemote, params)
+	event, flushExpired := agent_runtime.EnqueueV2EventDeferred(uuid, v2.MethodAgentRemote, params)
 	if event.ID == "" {
-		return errRemoteQueueFull
+		return errRemoteQueueFull, flushExpired
 	}
-	return nil
+	return nil, flushExpired
 }
 
 func putSessionUnderDeliveryGate(session *remoteSession) error {
@@ -319,6 +327,37 @@ func putSessionUnderDeliveryGate(session *remoteSession) error {
 
 func noStore(c *gin.Context) {
 	c.Header("Cache-Control", "no-store, private")
+}
+
+func sanitizeRemoteStartDir(raw string) string {
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == '\u2028' || r == '\u2029' {
+			return ""
+		}
+	}
+	dir := strings.TrimSpace(raw)
+	if dir == "" || len(dir) > 1024 {
+		return ""
+	}
+	// Reject UNC / network share / device paths (e.g. \\server\share, //server/share,
+	// /\server\share, \/server/share) so opening a terminal on Windows cannot trigger
+	// outbound SMB authentication or open NT devices.
+	if strings.HasPrefix(dir, `\\`) || strings.HasPrefix(dir, "//") ||
+		strings.HasPrefix(dir, `/\`) || strings.HasPrefix(dir, `\/`) {
+		return ""
+	}
+	if strings.HasPrefix(dir, "/") {
+		if strings.Contains(dir, `\`) {
+			return ""
+		}
+		return dir
+	}
+	if len(dir) >= 3 &&
+		((dir[0] >= 'a' && dir[0] <= 'z') || (dir[0] >= 'A' && dir[0] <= 'Z')) &&
+		dir[1] == ':' && (dir[2] == '\\' || dir[2] == '/') {
+		return dir
+	}
+	return ""
 }
 
 func rotatedGrantData(nextGrant string, grantExpires time.Time) gin.H {

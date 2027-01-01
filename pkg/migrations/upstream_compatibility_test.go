@@ -10,77 +10,24 @@ import (
 
 	"github.com/nuomiiiii/lite/database/metricstore"
 	appconfig "github.com/nuomiiiii/lite/pkg/config"
-	"github.com/nuomiiiii/lite/pkg/migrations"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
-const compatibilityNodeID = "upstream-node"
+const compatibilityNodeID = "lite-storage-node"
 
 type compatibilityExpected struct {
 	trafficUp   int64
 	trafficDown int64
 }
 
-func TestUpstreamMainDatabaseUpgradeCompatibility(t *testing.T) {
-	versions := []struct {
-		name        string
-		withTraffic bool
-	}{
-		{name: "1.1.x"},
-		{name: "1.2.5"},
-		{name: "1.2.5-fix2"},
-		{name: "1.2.6", withTraffic: true},
-		{name: "1.2.7", withTraffic: true},
-		{name: "1.2.8", withTraffic: true},
-		{name: "1.2.8-fix", withTraffic: true},
-		{name: "1.3.0", withTraffic: true},
-		{name: "1.3.1", withTraffic: true},
-	}
-
-	for _, version := range versions {
-		t.Run(version.name, func(t *testing.T) {
-			ctx := context.Background()
-			closeActiveMetricStore(t)
-			mainDB := openCompatibilityConfigDB(t)
-			base := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Hour).Add(17 * time.Minute)
-			seedLegacyMainMonitoring(t, mainDB, base, version.withTraffic)
-
-			metricPath := filepath.Join(t.TempDir(), "metrics.db")
-			cfg := &metricstore.MetricStoreConfig{Driver: "sqlite", DSN: metricPath, TablePrefix: "metric_"}
-			store, err := metricstore.OpenStoreForMigrationWithProgress(ctx, cfg, 1, nil)
-			if err != nil {
-				t.Fatalf("open V4 migration target: %v", err)
-			}
-			if _, err := migrations.MigrateLegacyMonitoring(ctx, mainDB, store, nil); err != nil {
-				_ = store.Close()
-				t.Fatalf("migrate %s monitoring tables: %v", version.name, err)
-			}
-			if err := store.Close(); err != nil {
-				t.Fatalf("close V4 migration target: %v", err)
-			}
-			activateCompatibilityStore(t, metricPath)
-
-			expected := compatibilityExpected{}
-			if version.withTraffic {
-				expected.trafficUp = 123456789
-				expected.trafficDown = 987654321
-			}
-			assertCompatibilityReadAPIs(t, base.Truncate(time.Hour), expected)
-		})
-	}
-}
-
-func TestUpstreamMetricDatabaseUpgradeCompatibility(t *testing.T) {
+func TestMetricDatabaseUpgradeCompatibility(t *testing.T) {
 	versions := []struct {
 		name          string
 		withWatermark bool
 	}{
-		{name: "1.2.5"},
-		{name: "1.2.7", withWatermark: true},
-		{name: "1.2.8", withWatermark: true},
-		{name: "1.2.8-fix", withWatermark: true},
-		{name: "1.3.0", withWatermark: true},
+		{name: "without-watermark"},
+		{name: "with-watermark", withWatermark: true},
 	}
 	for _, version := range versions {
 		t.Run(version.name, func(t *testing.T) {
@@ -133,60 +80,6 @@ func openCompatibilityConfigDB(t *testing.T) *gorm.DB {
 	}
 	appconfig.SetDb(db)
 	return db
-}
-
-func seedLegacyMainMonitoring(t *testing.T, db *gorm.DB, base time.Time, withTraffic bool) {
-	t.Helper()
-	trafficColumns := ""
-	trafficColumnNames := ""
-	trafficValues := ""
-	trafficArgs := []any{}
-	if withTraffic {
-		trafficColumns = ", traffic_up INTEGER NOT NULL, traffic_down INTEGER NOT NULL"
-		trafficColumnNames = ", traffic_up, traffic_down"
-		trafficValues = ", ?, ?"
-		trafficArgs = append(trafficArgs, int64(123456789), int64(987654321))
-	}
-	statements := []string{
-		`CREATE TABLE records (
-		 client TEXT NOT NULL, time DATETIME NOT NULL, cpu REAL NOT NULL, gpu REAL NOT NULL,
-		 ram INTEGER NOT NULL, ram_total INTEGER NOT NULL, swap INTEGER NOT NULL, swap_total INTEGER NOT NULL,
-		 load REAL NOT NULL, temp REAL NOT NULL, disk INTEGER NOT NULL, disk_total INTEGER NOT NULL,
-		 net_in INTEGER NOT NULL, net_out INTEGER NOT NULL, net_total_up INTEGER NOT NULL, net_total_down INTEGER NOT NULL,
-		 process INTEGER NOT NULL, connections INTEGER NOT NULL, connections_udp INTEGER NOT NULL` + trafficColumns + `)`,
-		`CREATE TABLE gpu_records (
-		 client TEXT NOT NULL, time DATETIME NOT NULL, device_index INTEGER NOT NULL, device_name TEXT NOT NULL,
-		 mem_total INTEGER NOT NULL, mem_used INTEGER NOT NULL, utilization REAL NOT NULL, temperature INTEGER NOT NULL)`,
-		`CREATE TABLE ping_records (
-		 client TEXT NOT NULL, task_id INTEGER NOT NULL, time DATETIME NOT NULL, value INTEGER NOT NULL)`,
-	}
-	for _, statement := range statements {
-		if err := db.Exec(statement).Error; err != nil {
-			t.Fatalf("create legacy main monitoring schema: %v", err)
-		}
-	}
-	recordArgs := []any{
-		compatibilityNodeID, base, 42.5, 13.5,
-		int64(2048), int64(4096), int64(128), int64(1024), 0.75, 51.5,
-		int64(500000), int64(1000000), int64(1200), int64(3400),
-		int64(8000000000123), int64(7000000000456), 87, 321, 12,
-	}
-	recordArgs = append(recordArgs, trafficArgs...)
-	query := `INSERT INTO records
-		(client, time, cpu, gpu, ram, ram_total, swap, swap_total, load, temp, disk, disk_total,
-		 net_in, net_out, net_total_up, net_total_down, process, connections, connections_udp` + trafficColumnNames + `)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?` + trafficValues + `)`
-	if err := db.Exec(query, recordArgs...).Error; err != nil {
-		t.Fatalf("seed legacy load record: %v", err)
-	}
-	if err := db.Exec(`INSERT INTO gpu_records
-		(client, time, device_index, device_name, mem_total, mem_used, utilization, temperature)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, compatibilityNodeID, base, 0, "GPU 0", 8192, 4096, 67.5, 55).Error; err != nil {
-		t.Fatalf("seed legacy GPU record: %v", err)
-	}
-	if err := db.Exec(`INSERT INTO ping_records (client, task_id, time, value) VALUES (?, ?, ?, ?)`, compatibilityNodeID, 7, base, 36).Error; err != nil {
-		t.Fatalf("seed legacy ping record: %v", err)
-	}
 }
 
 func seedLegacyMetricStore(t *testing.T, path string, base time.Time, withWatermark bool) {
@@ -252,15 +145,6 @@ func seedLegacyMetricStore(t *testing.T, path string, base time.Time, withWaterm
 	if err := db.Close(); err != nil {
 		t.Fatalf("close legacy metric database: %v", err)
 	}
-}
-
-func activateCompatibilityStore(t *testing.T, metricPath string) {
-	t.Helper()
-	setCompatibilityMetricConfig(t, metricPath)
-	if err := metricstore.InitializeStore(); err != nil {
-		t.Fatalf("activate compatibility metric store: %v", err)
-	}
-	t.Cleanup(func() { _ = metricstore.CloseStoreContext(context.Background()) })
 }
 
 func setCompatibilityMetricConfig(t *testing.T, metricPath string) {

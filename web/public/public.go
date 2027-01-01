@@ -1,7 +1,9 @@
 package public
 
 import (
+	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -17,10 +19,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 	"github.com/nuomiiiii/lite/pkg/config"
 	"github.com/nuomiiiii/lite/pkg/thememanifest"
+	"github.com/nuomiiiii/lite/utils/requestscheme"
 )
 
 var legacyDefaultFaviconSHA256 = [32]byte{
@@ -53,7 +57,7 @@ const themeBundleMigrationKey = "theme_bundle_migration_v1"
 
 const currentThemeBundleMigration = 12
 
-const adminApplicationTitle = "轻量.Lite Monitor"
+const adminApplicationTitle = "Lite Monitor"
 
 const themeChangeReloadScript = `<script>(()=>{window.addEventListener("storage",(event)=>{if(event.key==="lite-active-theme-changed"||event.key==="komari-active-theme-changed"){window.location.reload();}});})();</script>`
 
@@ -227,8 +231,8 @@ func renderApplicationIdentityWithTitle(htmlStr, title string, synchronizeTitle 
 		htmlStr = renderDocumentTitle(htmlStr, title)
 	}
 	appleTitle := `<meta name="apple-mobile-web-app-title" content="` + html.EscapeString(title) + `" />`
-	if appleApplicationTitlePattern.MatchString(htmlStr) {
-		htmlStr = appleApplicationTitlePattern.ReplaceAllString(htmlStr, appleTitle)
+	if location := appleApplicationTitlePattern.FindStringIndex(htmlStr); location != nil {
+		htmlStr = htmlStr[:location[0]] + appleTitle + htmlStr[location[1]:]
 	} else if location := headClosePattern.FindStringIndex(htmlStr); location != nil {
 		htmlStr = htmlStr[:location[0]] + appleTitle + htmlStr[location[0]:]
 	}
@@ -398,73 +402,111 @@ func isSafePath(basePath, targetPath string) bool {
 }
 
 func embeddedFileContent(root, relativePath string) ([]byte, string, bool) {
-	cleanPath := path.Clean(strings.TrimPrefix(filepath.ToSlash(relativePath), "/"))
-	if cleanPath == "." || cleanPath == ".." || strings.HasPrefix(cleanPath, "../") {
-		return nil, "", false
-	}
-	content, err := fs.ReadFile(PublicFS, path.Join(root, cleanPath))
-	if err != nil {
-		return nil, "", false
-	}
-	return content, contentTypeForPath(cleanPath), true
+	content, mimeType, _, _, ok := embeddedFileAsset(root, relativePath, false)
+	return content, mimeType, ok
 }
 
-// sharedThemeAssetContent returns bundled artwork for the shared paths themes
+// sharedThemeFileAsset returns bundled artwork for the shared paths themes
 // reference without shipping themselves. Only flags and OS logos take part;
 // every other missing file keeps returning 404.
-func sharedThemeAssetContent(relativePath string) ([]byte, string, bool) {
-	cleanPath := path.Clean(strings.TrimPrefix(filepath.ToSlash(relativePath), "/"))
+func sharedThemeFileAsset(ctx context.Context, relativePath string, preferGzip bool) ([]byte, string, bool, bool, bool) {
+	cleanPath, ok := cleanAssetSubpath(relativePath)
+	if !ok {
+		return nil, "", false, false, false
+	}
 	switch {
 	case strings.HasPrefix(cleanPath, "dist/assets/flags/"):
-		return embeddedFileContent("systemUI", cleanPath)
+		return embeddedFileAssetWithContext(ctx, "systemUI", cleanPath, preferGzip)
 	case strings.HasPrefix(cleanPath, "dist/assets/logo/"):
-		return embeddedFileContent("sharedThemeAssets/logo", strings.TrimPrefix(cleanPath, "dist/assets/logo/"))
+		return embeddedFileAssetWithContext(ctx, "sharedThemeAssets/logo", strings.TrimPrefix(cleanPath, "dist/assets/logo/"), preferGzip)
 	default:
-		return nil, "", false
+		return nil, "", false, false, false
 	}
 }
 
 func contentTypeForPath(filePath string) string {
-	if strings.EqualFold(filepath.Ext(filePath), ".ico") {
+	switch strings.ToLower(filepath.Ext(filePath)) {
+	case ".js", ".mjs", ".cjs":
+		return "text/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".html", ".htm":
+		return "text/html; charset=utf-8"
+	case ".json", ".map":
+		return "application/json; charset=utf-8"
+	case ".webmanifest":
+		return "application/manifest+json; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".ico":
 		return "image/x-icon"
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".webp":
+		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	case ".woff":
+		return "font/woff"
+	case ".woff2":
+		return "font/woff2"
+	case ".ttf":
+		return "font/ttf"
+	case ".otf":
+		return "font/otf"
+	case ".txt":
+		return "text/plain; charset=utf-8"
+	case ".xml":
+		return "application/xml; charset=utf-8"
+	case ".wasm":
+		return "application/wasm"
+	case ".gz":
+		return "application/gzip"
 	}
-	return mime.TypeByExtension(filepath.Ext(filePath))
+	if detected := mime.TypeByExtension(filepath.Ext(filePath)); detected != "" {
+		return detected
+	}
+	return "application/octet-stream"
 }
 
 func validThemeID(themeID string) bool {
-	return themeID != "" && !strings.Contains(themeID, "..") &&
-		!strings.ContainsAny(themeID, `/\\`)
+	if strings.TrimSpace(themeID) == "" ||
+		themeID != strings.TrimSpace(themeID) ||
+		strings.HasPrefix(themeID, ".") ||
+		strings.HasSuffix(themeID, ".") ||
+		strings.Contains(themeID, "..") ||
+		strings.ContainsAny(themeID, `/\:`) {
+		return false
+	}
+	for _, r := range themeID {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func localThemeFileContent(themeID, relativePath string) ([]byte, string, bool) {
-	if !validThemeID(themeID) {
-		return nil, "", false
-	}
-	cleanPath := filepath.Clean(strings.TrimPrefix(relativePath, "/"))
-	themeBasePath := filepath.Join(DataDir, ThemesDir, themeID)
-	if !isSafePath(themeBasePath, cleanPath) {
-		return nil, "", false
-	}
-	localPath := filepath.Join(themeBasePath, cleanPath)
-	if info, err := os.Stat(localPath); err == nil && !info.IsDir() {
-		content, err := os.ReadFile(localPath)
-		if err == nil {
-			return content, contentTypeForPath(localPath), true
-		}
-	}
-	return nil, "", false
+	content, mimeType, _, _, ok := localThemeFileAsset(themeID, relativePath, false)
+	return content, mimeType, ok
 }
 
 func IsLocalThemeUsable(themeID string) bool {
-	if !validThemeID(themeID) {
+	realBaseDir, ok := resolveLocalThemeBaseDir(themeID)
+	if !ok {
 		return false
 	}
-	base := filepath.Join(DataDir, ThemesDir, themeID)
-	if _, ok := thememanifest.FindInDir(base); !ok {
+	manifestPath, ok := thememanifest.FindInDir(realBaseDir)
+	if !ok {
 		return false
 	}
-	info, err := os.Stat(filepath.Join(base, DistDir, IndexFile))
-	return err == nil && !info.IsDir()
+	if _, _, ok := resolveLocalThemeRegularFile(realBaseDir, manifestPath); !ok {
+		return false
+	}
+	_, _, ok = resolveLocalThemeRegularFile(realBaseDir, filepath.Join(realBaseDir, DistDir, IndexFile))
+	return ok
 }
 
 func installEmbeddedTheme(root, themeID string) error {
@@ -569,11 +611,19 @@ func themeVersionNewer(candidate, installed string) bool {
 }
 
 func localThemeVersion(themeID string) string {
-	manifestPath, ok := thememanifest.FindInDir(filepath.Join(DataDir, ThemesDir, themeID))
+	realBaseDir, ok := resolveLocalThemeBaseDir(themeID)
 	if !ok {
 		return ""
 	}
-	content, err := os.ReadFile(manifestPath)
+	manifestPath, ok := thememanifest.FindInDir(realBaseDir)
+	if !ok {
+		return ""
+	}
+	realManifest, _, ok := resolveLocalThemeRegularFile(realBaseDir, manifestPath)
+	if !ok {
+		return ""
+	}
+	content, err := os.ReadFile(realManifest)
 	if err != nil {
 		return ""
 	}
@@ -700,16 +750,15 @@ func indexTemplateSourceIdentity(privateApplication bool, themeID, targetFile st
 		return "embedded:systemUI", true
 	}
 	if IsLocalThemeUsable(themeID) {
-		localPath := filepath.Join(DataDir, ThemesDir, themeID, filepath.FromSlash(targetFile))
+		localPath, _, ok := localThemePlainFilePath(themeID, targetFile)
+		if !ok {
+			return "", false
+		}
 		info, err := os.Stat(localPath)
 		if err != nil || info.IsDir() {
 			return "", false
 		}
-		absPath, err := filepath.Abs(localPath)
-		if err != nil {
-			absPath = localPath
-		}
-		return fmt.Sprintf("local:%s:%d:%d", absPath, info.ModTime().UnixNano(), info.Size()), true
+		return fmt.Sprintf("local:%s:%d:%d", localPath, info.ModTime().UnixNano(), info.Size()), true
 	}
 	return "embedded:bundledThemes/Lite-theme", true
 }
@@ -727,15 +776,20 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 		return cfg
 	}
 
-	getPublicFileContent := func(themeID, relativePath string) ([]byte, string, bool) {
+	getPublicFileAsset := func(ctx context.Context, themeID, relativePath string, preferGzip bool) ([]byte, string, bool, bool, bool) {
 		if IsLocalThemeUsable(themeID) {
-			if content, mimeType, exists := localThemeFileContent(themeID, relativePath); exists {
-				return content, mimeType, true
+			if content, mimeType, isGzip, varyEncoding, exists := localThemeFileAssetWithContext(ctx, themeID, relativePath, preferGzip); exists {
+				return content, mimeType, isGzip, varyEncoding, true
 			}
-		} else if content, mimeType, exists := embeddedFileContent("bundledThemes/Lite-theme", relativePath); exists {
-			return content, mimeType, true
+		} else if content, mimeType, isGzip, varyEncoding, exists := embeddedFileAssetWithContext(ctx, "bundledThemes/Lite-theme", relativePath, preferGzip); exists {
+			return content, mimeType, isGzip, varyEncoding, true
 		}
-		return sharedThemeAssetContent(relativePath)
+		return sharedThemeFileAsset(ctx, relativePath, preferGzip)
+	}
+
+	getPublicFileContent := func(themeID, relativePath string) ([]byte, string, bool) {
+		content, mimeType, _, _, ok := getPublicFileAsset(context.Background(), themeID, relativePath, false)
+		return content, mimeType, ok
 	}
 
 	serveWebAppManifest := func(c *gin.Context) {
@@ -864,7 +918,9 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 
 		localFavicon := filepath.Join(DataDir, FaviconFile)
 		if _, err := os.Stat(localFavicon); err == nil {
-			c.Header("Content-Type", contentTypeForPath(localFavicon))
+			mimeType := contentTypeForPath(localFavicon)
+			applyStaticAssetSecurityHeaders(c, mimeType)
+			c.Header("Content-Type", mimeType)
 			c.File(localFavicon)
 			return
 		}
@@ -873,12 +929,14 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 		themeFaviconPath := path.Join(DistDir, FaviconFile)
 		content, mimeType, exists := getPublicFileContent(cfg[config.ThemeKey].(string), themeFaviconPath)
 		if exists {
+			applyStaticAssetSecurityHeaders(c, mimeType)
 			c.Data(http.StatusOK, mimeType, content)
 			return
 		}
 
 		content, mimeType, exists = embeddedFileContent("systemUI", themeFaviconPath)
 		if exists {
+			applyStaticAssetSecurityHeaders(c, mimeType)
 			c.Data(http.StatusOK, mimeType, content)
 			return
 		}
@@ -890,19 +948,24 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 
 	// System application assets are immutable and independent from public themes.
 	r.GET("/system-assets/*path", func(c *gin.Context) {
-		if c.Param("path") == "/manifest.json" {
+		rawParam := c.Param("path")
+		if rawParam == "/manifest.json" {
 			serveWebAppManifest(c)
 			return
 		}
-		filePath := path.Join(DistDir, c.Param("path"))
-		content, mimeType, exists := embeddedFileContent("systemUI", filePath)
+		cleanRel, ok := cleanAssetSubpath(rawParam)
+		if !ok {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		content, mimeType, isGzip, varyEncoding, exists := embeddedFileAssetWithContext(c.Request.Context(), "systemUI/"+DistDir, cleanRel, acceptsGzipEncoding(c))
 		if !exists {
 			c.Status(http.StatusNotFound)
 			return
 		}
 		setStaticCacheHeaders(c, c.Request.URL.Path)
 		applySystemScriptWorkerPolicy(c, c.Request.URL.Path, mimeType)
-		c.Data(http.StatusOK, mimeType, content)
+		writeStaticAssetResponse(c, mimeType, content, isGzip, varyEncoding)
 	})
 
 	// 2. Static theme files are served only from installed, manageable themes.
@@ -936,7 +999,7 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 				return
 			}
 
-			if allowTempKey == "" || tempKey != allowTempKey {
+			if allowTempKey == "" || subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowTempKey)) != 1 {
 				return
 			}
 			now := time.Now().Unix()
@@ -945,15 +1008,15 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 			}
 			expireSeconds := int(tempKeyExpireTime - now)
 			if expireSeconds > 0 {
-				c.SetCookie(
-					"temp_key",    // key
-					tempKey,       // value
-					expireSeconds, // maxAge（秒）
-					"/",           // path
-					"",            // domain
-					false,         // secure
-					false,         // httpOnly
-				)
+				http.SetCookie(c.Writer, &http.Cookie{
+					Name:     "temp_key",
+					Value:    tempKey,
+					MaxAge:   expireSeconds,
+					Path:     "/",
+					Secure:   requestscheme.IsHTTPS(c.Request),
+					HttpOnly: true,
+					SameSite: http.SameSiteLaxMode,
+				})
 			}
 		}()
 		reqPath := c.Request.URL.Path
@@ -970,24 +1033,34 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 		// index.html is a live document, not a static asset. It must pass
 		// through serveIndex so site metadata and custom Head/Body content
 		// are applied even when a browser requests the file explicitly.
-		if reqPath == "/index.html" {
+		cleanRel, hasCleanRel := cleanAssetSubpath(reqPath)
+		if strings.EqualFold(reqPath, "/index.html") || (hasCleanRel && strings.EqualFold(cleanRel, IndexFile)) {
 			serveIndex(c)
 			return
 		}
 
-		distPath := path.Join(DistDir, reqPath)
-
-		var content []byte
-		var mimeType string
-		var exists bool
-		if !isPrivateApplicationPath(reqPath) {
-			content, mimeType, exists = getPublicFileContent(cfg[config.ThemeKey].(string), distPath)
-		}
-		if exists {
-			applyThemeScriptWorkerPolicy(c, reqPath, mimeType)
-			setStaticCacheHeaders(c, reqPath)
-			c.Data(http.StatusOK, mimeType, content)
-			return
+		if hasCleanRel && !isPrivateApplicationPath(reqPath) {
+			distPath := path.Join(DistDir, cleanRel)
+			themeID := cfg[config.ThemeKey].(string)
+			content, mimeType, isGzip, varyEncoding, exists := getPublicFileAsset(c.Request.Context(), themeID, distPath, acceptsGzipEncoding(c))
+			if exists {
+				applyThemeScriptWorkerPolicy(c, reqPath, mimeType)
+				setStaticCacheHeaders(c, reqPath)
+				writeStaticAssetResponse(c, mimeType, content, isGzip, varyEncoding)
+				return
+			}
+			// Large (>16 MiB) plain files in local themes bypass in-memory buffering
+			// and stream directly via http.ServeFile.
+			if IsLocalThemeUsable(themeID) {
+				if localPath, fileMime, ok := localThemePlainFilePath(themeID, distPath); ok {
+					applyThemeScriptWorkerPolicy(c, reqPath, fileMime)
+					setStaticCacheHeaders(c, reqPath)
+					applyStaticAssetSecurityHeaders(c, fileMime)
+					c.Header("Content-Type", fileMime)
+					c.File(localPath)
+					return
+				}
+			}
 		}
 
 		if ext := filepath.Ext(reqPath); ext != "" && ext != ".html" {
@@ -1015,8 +1088,9 @@ func applyPrivilegedPageHeaders(c *gin.Context) {
 }
 
 func isPrivateApplicationPath(requestPath string) bool {
+	cleaned := path.Clean("/" + strings.TrimPrefix(requestPath, "/"))
 	for _, prefix := range []string{"/admin-app", "/admin", "/terminal", "/install", "/manage"} {
-		if requestPath == prefix || strings.HasPrefix(requestPath, prefix+"/") {
+		if cleaned == prefix || strings.HasPrefix(cleaned, prefix+"/") {
 			return true
 		}
 	}
@@ -1024,7 +1098,8 @@ func isPrivateApplicationPath(requestPath string) bool {
 }
 
 func isAdminApplicationPath(requestPath string) bool {
-	return requestPath == "/admin" || strings.HasPrefix(requestPath, "/admin/")
+	cleaned := path.Clean("/" + strings.TrimPrefix(requestPath, "/"))
+	return cleaned == "/admin" || strings.HasPrefix(cleaned, "/admin/")
 }
 
 func isLegacyAdminDashboardPath(requestPath string) bool {
@@ -1091,6 +1166,7 @@ func applySystemScriptWorkerPolicy(c *gin.Context, requestPath, mimeType string)
 }
 
 func setStaticCacheHeaders(c *gin.Context, requestPath string) {
+	requestPath = path.Clean("/" + strings.TrimPrefix(requestPath, "/"))
 	name := strings.ToLower(path.Base(requestPath))
 	switch name {
 	case "index.html", "sw.js", "service-worker.js", "registersw.js", "manifest.json", "manifest.webmanifest":

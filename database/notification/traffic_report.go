@@ -72,7 +72,7 @@ func buildEnabledTrafficReportNotifications(uuids []string, existing []models.Tr
 
 // ListTrafficReportNotifications 获取所有流量定时报告配置（关联客户端信息）
 func ListTrafficReportNotifications() ([]models.TrafficReportNotification, error) {
-	db := dbcore.GetDBInstance()
+	db := dbcore.GetReadDBInstance()
 	var notifications []models.TrafficReportNotification
 	err := db.Model(&models.TrafficReportNotification{}).Preload("ClientInfo").Find(&notifications).Error
 	return notifications, err

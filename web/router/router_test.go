@@ -88,11 +88,17 @@ func TestRegisterProtectsClientTokenRoutesWithSensitive2FA(t *testing.T) {
 	if !bytes.Contains(source, []byte(`theme.Use(api.RejectAPIKey())`)) {
 		t.Fatal("theme APIs must reject API keys")
 	}
-	if !bytes.Contains(source, []byte(`g.GET("/download/backup", api.RejectAPIKey(), admin.DownloadBackup)`)) {
-		t.Fatal("backup download must reject API keys")
+	if bytes.Contains(source, []byte(`g.GET("/download/backup"`)) {
+		t.Fatal("GET backup download route must not be exposed; use POST only")
 	}
-	if !bytes.Contains(source, []byte(`uploadGroup.Use(api.RejectAPIKey())`)) {
-		t.Fatal("archive upload must reject API keys")
+	if !bytes.Contains(source, []byte(`g.POST("/download/backup", api.RejectAPIKey(), api.RejectNonSameOriginFetch(), api.RequireSensitive2FA(), admin.DownloadBackup)`)) {
+		t.Fatal("POST backup download must reject API keys, enforce same-origin fetch, and require sensitive 2FA")
+	}
+	if !bytes.Contains(source, []byte(`clientGroup.POST("/:uuid/deployment-profile", api.RejectAPIKey(), jsonRpc.Bind("admin:saveClientDeploymentProfile"`)) {
+		t.Fatal("deployment profile mutation must reject API keys")
+	}
+	if !bytes.Contains(source, []byte(`uploadGroup.Use(api.RejectAPIKey(), api.RejectNonSameOriginFetch())`)) {
+		t.Fatal("archive upload must reject API keys and enforce same-origin fetch")
 	}
 	if !bytes.Contains(source, []byte(`g.POST("/update/user", api.RejectAPIKey(), admin.UpdateUser)`)) {
 		t.Fatal("user update must reject API keys")
@@ -103,8 +109,14 @@ func TestRegisterProtectsClientTokenRoutesWithSensitive2FA(t *testing.T) {
 	if !bytes.Contains(source, []byte("twoFactor.Use(api.RejectAPIKey())")) {
 		t.Fatal("2FA APIs must reject API keys")
 	}
-	if !bytes.Contains(source, []byte("oauth2.Use(api.RejectAPIKey())")) {
-		t.Fatal("SSO bind/unbind APIs must reject API keys")
+	if !bytes.Contains(source, []byte(`oauth2.Use(api.RejectAPIKey(), api.RejectNonSameOriginFetch())`)) {
+		t.Fatal("SSO bind/unbind APIs must reject API keys and enforce same-origin fetch")
+	}
+	if !bytes.Contains(source, []byte(`oauth2.POST("/unbind", api.RequireSensitive2FA(), admin.UnbindExternalAccount)`)) {
+		t.Fatal("SSO unbind must require sensitive 2FA")
+	}
+	if !bytes.Contains(source, []byte(`account.DELETE("/passkeys/:id", api.RejectNonSameOriginFetch(), api.RequireSensitive2FA(), admin.DeletePasskey)`)) {
+		t.Fatal("Passkey deletion must enforce same-origin fetch and require sensitive 2FA")
 	}
 }
 
@@ -167,6 +179,9 @@ func TestRegisterRemovesLegacyAgentAndTerminalRoutes(t *testing.T) {
 	}
 	if !routes["POST /api/admin/account/passkeys/confirm/options"] || !routes["GET /api/admin/oauth2/confirm-passkey"] {
 		t.Fatal("passkey confirmation routes are missing")
+	}
+	if !routes["POST /api/oauth/2fa/cancel"] {
+		t.Fatal("oauth 2fa cancel route is missing")
 	}
 }
 

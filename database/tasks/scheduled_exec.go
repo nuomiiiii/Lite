@@ -17,13 +17,13 @@ var ErrScheduledExecOrder = errors.New("scheduled task order is invalid")
 
 func ListScheduledExecs() ([]models.ScheduledExec, error) {
 	var rows []models.ScheduledExec
-	err := dbcore.GetDBInstance().Order("sort_order asc, created_at desc, id desc").Find(&rows).Error
+	err := dbcore.GetReadDBInstance().Order("sort_order asc, created_at desc, id desc").Find(&rows).Error
 	return rows, err
 }
 
 func GetScheduledExec(id string) (*models.ScheduledExec, error) {
 	var row models.ScheduledExec
-	err := dbcore.GetDBInstance().Where("id = ?", id).First(&row).Error
+	err := dbcore.GetReadDBInstance().Where("id = ?", id).First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
@@ -35,7 +35,7 @@ func GetScheduledExec(id string) (*models.ScheduledExec, error) {
 
 func CountScheduledExecs() (int64, error) {
 	var count int64
-	err := dbcore.GetDBInstance().Model(&models.ScheduledExec{}).Count(&count).Error
+	err := dbcore.GetReadDBInstance().Model(&models.ScheduledExec{}).Count(&count).Error
 	return count, err
 }
 
@@ -103,7 +103,7 @@ func SaveScheduledExec(row *models.ScheduledExec) error {
 
 func ListDueScheduledExecs(now time.Time) ([]models.ScheduledExec, error) {
 	var rows []models.ScheduledExec
-	err := dbcore.GetDBInstance().
+	err := dbcore.GetReadDBInstance().
 		Where("enabled = ? AND next_run_at IS NOT NULL", true).
 		Find(&rows).Error
 	if err != nil {
@@ -327,7 +327,7 @@ func ListScheduledExecRuns(scheduleID string, limit int) ([]models.ScheduledExec
 		limit = 50
 	}
 	var rows []models.ScheduledExecRun
-	err := dbcore.GetDBInstance().
+	err := dbcore.GetReadDBInstance().
 		Where("schedule_id = ?", scheduleID).
 		Order("started_at desc, id desc").
 		Limit(limit).
@@ -341,7 +341,7 @@ func LatestScheduledExecRuns(ids []string) (map[string]models.ScheduledExecRun, 
 		return out, nil
 	}
 	var rows []models.ScheduledExecRun
-	err := dbcore.GetDBInstance().
+	err := dbcore.GetReadDBInstance().
 		Where("schedule_id IN ?", ids).
 		Order("started_at desc, id desc").
 		Find(&rows).Error
@@ -359,7 +359,7 @@ func LatestScheduledExecRuns(ids []string) (map[string]models.ScheduledExecRun, 
 
 // ListScheduledExecIDs returns every saved task. all ignores owner.
 func ListScheduledExecIDs(owner string, all bool) ([]string, error) {
-	db := dbcore.GetDBInstance().Model(&models.ScheduledExec{})
+	db := dbcore.GetReadDBInstance().Model(&models.ScheduledExec{})
 	if !all {
 		db = db.Where("owner_user_uuid = ?", owner)
 	}
@@ -374,7 +374,7 @@ func ScheduledExecTaskIDs(scheduleIDs []string) ([]string, error) {
 		return nil, nil
 	}
 	var ids []string
-	err := dbcore.GetDBInstance().Model(&models.ScheduledExecRun{}).
+	err := dbcore.GetReadDBInstance().Model(&models.ScheduledExecRun{}).
 		Where("schedule_id IN ? AND task_id <> ''", scheduleIDs).
 		Distinct("task_id").
 		Pluck("task_id", &ids).Error
@@ -384,18 +384,24 @@ func ScheduledExecTaskIDs(scheduleIDs []string) ([]string, error) {
 // ScheduledExecBusy reports whether any dispatched run still has unfinished output.
 // Age does not clear the guard; a finished or cancelled result does.
 func ScheduledExecBusy(scheduleID string) (bool, error) {
-	var runs []models.ScheduledExecRun
-	err := dbcore.GetDBInstance().
+	db := dbcore.GetReadDBInstance()
+	var taskIDs []string
+	err := db.Model(&models.ScheduledExecRun{}).
 		Where("schedule_id = ? AND status = ? AND task_id <> ''", scheduleID, models.ScheduledExecRunDispatched).
-		Find(&runs).Error
-	if err != nil {
+		Distinct("task_id").
+		Pluck("task_id", &taskIDs).Error
+	if err != nil || len(taskIDs) == 0 {
 		return false, err
 	}
-	db := dbcore.GetDBInstance()
-	for _, run := range runs {
+	for i := 0; i < len(taskIDs); i += taskWriteChunkSize {
+		end := i + taskWriteChunkSize
+		if end > len(taskIDs) {
+			end = len(taskIDs)
+		}
 		var pending int64
 		if err := db.Model(&models.TaskResult{}).
-			Where("task_id = ? AND finished_at IS NULL", run.TaskID).
+			Where("task_id IN ? AND finished_at IS NULL", taskIDs[i:end]).
+			Limit(1).
 			Count(&pending).Error; err != nil {
 			return false, err
 		}

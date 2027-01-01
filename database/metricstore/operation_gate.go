@@ -20,6 +20,9 @@ func newStoreOperationGate() *storeOperationGate {
 }
 
 func (g *storeOperationGate) Acquire(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return g.semaphore.Acquire(ctx, storeOperationGateWeight)
 }
 
@@ -32,6 +35,9 @@ func (g *storeOperationGate) Release() {
 }
 
 func (g *storeOperationGate) AcquireShared(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return g.semaphore.Acquire(ctx, 1)
 }
 

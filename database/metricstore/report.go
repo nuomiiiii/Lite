@@ -7,6 +7,7 @@ import (
 	"math"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,25 +26,32 @@ type reportTrafficState struct {
 }
 
 type reportTrafficValues struct {
-	initialized bool
-	timestamp   time.Time
-	hasUp       bool
-	totalUp     int64
-	hasDown     bool
-	totalDown   int64
-	hasUptime   bool
-	uptime      int64
+	initialized  bool
+	timestamp    time.Time
+	hasUp        bool
+	totalUp      int64
+	lastUpRate   int64
+	hasDown      bool
+	totalDown    int64
+	lastDownRate int64
+	hasUptime    bool
+	uptime       int64
 }
 
 var reportTrafficStates sync.Map
 
 const (
-	reportBatchInterval         = 3 * time.Second
-	reportBatchQueueSize        = 4096
-	pingBatchQueueSize          = 4096
-	reportBatchWriteTimeout     = 10 * time.Second
-	reportTrafficRateMultiplier = int64(4)
-	reportTrafficRateAllowance  = int64(64 * 1024 * 1024)
+	reportBatchInterval              = 5 * time.Second
+	pingBatchInterval                = 2 * time.Second
+	reportBatchQueueSize             = 512
+	pingBatchQueueSize               = 4096
+	pingBatchMaxFlushSize            = 500
+	reportBatchWriteTimeout          = 10 * time.Second
+	reportTrafficRateMultiplier      = int64(4)
+	reportTrafficRateAllowance       = int64(64 * 1024 * 1024)
+	reportTrafficLongGapThreshold    = 15 * time.Second
+	reportTrafficLongGapBytesPerSec  = int64(16 * 1024 * 1024)
+	reportTrafficLongGapMaxAllowance = int64(64 * 1024 * 1024 * 1024)
 )
 
 var (
@@ -58,27 +66,29 @@ var (
 type reportBatchRequest struct {
 	ctx  context.Context
 	done chan error
-	stop bool
 }
 
-type pingBatchItem struct {
-	rec  models.PingRecord
-	done chan error
+type queuedPingRecord struct {
+	record models.PingRecord
+	epoch  pingWriteEpoch
 }
 
 type reportBatchWorker struct {
 	mu             sync.Mutex
 	queue          chan v2.Report
-	pingQueue      chan pingBatchItem
+	pingQueue      chan queuedPingRecord
 	requests       chan reportBatchRequest
 	flushNudge     chan struct{}
+	pingFlushNudge chan struct{}
+	stopCh         chan struct{}
 	done           chan struct{}
 	reportInflight atomic.Int64
 	pingInflight   atomic.Int64
 	stopping       bool
+	stopErr        error
 }
 
-// StartReportBatcher starts the shared report writer.
+// StartReportBatcher starts the shared report and ping batch writer.
 func StartReportBatcher() {
 	reportBatcherMu.Lock()
 	defer reportBatcherMu.Unlock()
@@ -86,17 +96,21 @@ func StartReportBatcher() {
 		return
 	}
 	worker := &reportBatchWorker{
-		queue:      make(chan v2.Report, reportBatchQueueSize),
-		pingQueue:  make(chan pingBatchItem, pingBatchQueueSize),
-		requests:   make(chan reportBatchRequest, 1),
-		flushNudge: make(chan struct{}, 1),
-		done:       make(chan struct{}),
+		queue:          make(chan v2.Report, reportBatchQueueSize),
+		pingQueue:      make(chan queuedPingRecord, pingBatchQueueSize),
+		requests:       make(chan reportBatchRequest, 1),
+		flushNudge:     make(chan struct{}, 1),
+		pingFlushNudge: make(chan struct{}, 1),
+		stopCh:         make(chan struct{}),
+		done:           make(chan struct{}),
 	}
 	reportBatcher = worker
 	go worker.run()
 }
 
-// StopReportBatcher stops the report writer after flushing all queued reports.
+// StopReportBatcher stops the report writer after flushing all queued reports
+// and ping records. Signaling via stopCh is atomic and non-blocking so a
+// canceled caller context can never leave a zombie worker behind.
 func StopReportBatcher(ctx context.Context) error {
 	reportBatcherMu.Lock()
 	worker := reportBatcher
@@ -105,32 +119,29 @@ func StopReportBatcher(ctx context.Context) error {
 		return nil
 	}
 	worker.mu.Lock()
-	worker.stopping = true
+	alreadyStopping := worker.stopping
+	if !alreadyStopping {
+		worker.stopping = true
+		close(worker.stopCh)
+	}
 	worker.mu.Unlock()
 	reportBatcherMu.Unlock()
 
-	request := reportBatchRequest{ctx: ctx, done: make(chan error, 1), stop: true}
-	select {
-	case worker.requests <- request:
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	select {
-	case err := <-request.done:
-		<-worker.done
-		reportBatcherMu.Lock()
-		if reportBatcher == worker {
-			reportBatcher = nil
+	if !alreadyStopping {
+		if err := stopStoreMigration(ctx, false); err != nil {
+			logger.Warnf("metricstore", "Failed to cancel active store migration before stopping metric report batcher: %v", err)
 		}
-		reportBatcherMu.Unlock()
-		return err
+	}
+
+	select {
+	case <-worker.done:
+		return worker.stopErr
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
 
-// FlushReportBatch synchronously flushes queued load reports. Ping records are
-// written as soon as they are queued and are not delayed for this flush.
+// FlushReportBatch synchronously flushes queued load reports and ping records.
 func FlushReportBatch(ctx context.Context) error {
 	reportBatcherMu.Lock()
 	worker := reportBatcher
@@ -155,6 +166,8 @@ func FlushReportBatch(ctx context.Context) error {
 	select {
 	case err := <-request.done:
 		return err
+	case <-worker.done:
+		return ErrReportBatchStopped
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -203,6 +216,11 @@ func (w *reportBatchWorker) enqueueReport(ctx context.Context, report v2.Report)
 		return err
 	}
 	w.mu.Lock()
+	if w.stopping {
+		w.mu.Unlock()
+		_, err := writeReportBatch(ctx, []v2.Report{report})
+		return err
+	}
 	select {
 	case <-w.done:
 		w.mu.Unlock()
@@ -233,33 +251,42 @@ func (w *reportBatchWorker) enqueueReport(ctx context.Context, report v2.Report)
 	}
 }
 
-func (w *reportBatchWorker) enqueuePing(ctx context.Context, rec models.PingRecord) error {
+func (w *reportBatchWorker) enqueuePing(ctx context.Context, item queuedPingRecord) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	w.mu.Lock()
+	if w.stopping {
+		w.mu.Unlock()
+		return writePingRecords(ctx, []queuedPingRecord{item})
+	}
 	select {
 	case <-w.done:
 		w.mu.Unlock()
-		return writePingRecords(ctx, []models.PingRecord{rec})
+		return writePingRecords(ctx, []queuedPingRecord{item})
 	default:
 	}
 	w.pingInflight.Add(1)
 	w.mu.Unlock()
-	item := pingBatchItem{rec: rec, done: make(chan error, 1)}
+	defer w.pingInflight.Add(-1)
 	select {
 	case w.pingQueue <- item:
-		w.pingInflight.Add(-1)
-	case <-w.done:
-		w.pingInflight.Add(-1)
-		return writePingRecords(ctx, []models.PingRecord{rec})
-	case <-ctx.Done():
-		w.pingInflight.Add(-1)
-		return ctx.Err()
+		nudgeAt := pingBatchMaxFlushSize
+		if q := cap(w.pingQueue) * 3 / 4; q > 0 && q < nudgeAt {
+			nudgeAt = q
+		}
+		if len(w.pingQueue) >= nudgeAt {
+			w.nudgePingFlush()
+		}
+		return nil
+	default:
 	}
+	w.nudgePingFlush()
 	select {
-	case err := <-item.done:
-		return err
+	case w.pingQueue <- item:
+		return nil
+	case <-w.done:
+		return writePingRecords(ctx, []queuedPingRecord{item})
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -272,122 +299,106 @@ func (w *reportBatchWorker) nudgeFlush() {
 	}
 }
 
+func (w *reportBatchWorker) nudgePingFlush() {
+	select {
+	case w.pingFlushNudge <- struct{}{}:
+	default:
+	}
+}
+
 func (w *reportBatchWorker) run() {
-	ticker := time.NewTicker(reportBatchInterval)
-	defer ticker.Stop()
+	defer func() {
+		reportBatcherMu.Lock()
+		if reportBatcher == w {
+			reportBatcher = nil
+		}
+		reportBatcherMu.Unlock()
+		close(w.done)
+	}()
+
+	reportTicker := time.NewTicker(reportBatchInterval)
+	defer reportTicker.Stop()
+	pingTicker := time.NewTicker(pingBatchInterval)
+	defer pingTicker.Stop()
 
 	var pending []v2.Report
+	var pendingPings []queuedPingRecord
 	flushReports := func(ctx context.Context) error {
-		pending = append(pending, drainReportQueue(w.queue, cap(w.queue))...)
+		pending = append(pending, drainQueue(w.queue, cap(w.queue))...)
 		return writePendingReports(ctx, &pending)
 	}
-	const maxPingCoalesceBatch = 512
-	flushPings := func(ctx context.Context, first pingBatchItem, hasFirst bool) {
-		var batch []pingBatchItem
-		if hasFirst {
-			batch = make([]pingBatchItem, 1, min(maxPingCoalesceBatch, 1+len(w.pingQueue)))
-			batch[0] = first
-		}
-		for len(batch) < maxPingCoalesceBatch {
-			select {
-			case next := <-w.pingQueue:
-				batch = append(batch, next)
-			default:
-				goto drained
+	flushPings := func(ctx context.Context) error {
+		pendingPings = append(pendingPings, drainQueue(w.pingQueue, cap(w.pingQueue))...)
+		return writePendingPings(ctx, &pendingPings)
+	}
+	shutdownFlush := func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), reportBatchWriteTimeout)
+		defer cancel()
+		var pingErr, reportErr error
+		for {
+			if pingErr == nil {
+				pingErr = flushPings(stopCtx)
+			} else {
+				_ = drainQueue(w.pingQueue, cap(w.pingQueue))
 			}
-		}
-	drained:
-		if len(batch) == 0 {
-			return
-		}
-		writable := batch[:0]
-		for _, item := range batch {
-			assignment := PingAssignment{Client: item.rec.Client, TaskID: item.rec.TaskId}
-			if EntityWritesBlocked(item.rec.Client) || PingTaskWritesBlocked(item.rec.TaskId) || PingAssignmentWritesBlocked(assignment) {
-				item.done <- ErrMetricWriteBlocked
-				continue
+			if reportErr == nil {
+				reportErr = flushReports(stopCtx)
+			} else {
+				_ = drainQueue(w.queue, cap(w.queue))
 			}
-			writable = append(writable, item)
+			w.mu.Lock()
+			idle := w.pingInflight.Load() == 0 && len(w.pingQueue) == 0 &&
+				w.reportInflight.Load() == 0 && len(w.queue) == 0
+			if idle {
+				w.mu.Unlock()
+				break
+			}
+			w.mu.Unlock()
+			runtime.Gosched()
 		}
-		if len(writable) == 0 {
-			return
+		err := errors.Join(pingErr, reportErr)
+		if err != nil {
+			logger.Errorf("metricstore", "failed to flush metric report batch during shutdown: %v", err)
 		}
-		records := make([]models.PingRecord, len(writable))
-		for i, item := range writable {
-			records[i] = item.rec
-		}
-		err := writePingRecords(ctx, records)
-		for _, item := range writable {
-			item.done <- err
-		}
+		w.stopErr = err
 	}
 
 	for {
 		select {
-		case request := <-w.requests:
-			if !request.stop {
-				flushPings(request.ctx, pingBatchItem{}, false)
-				request.done <- flushReports(request.ctx)
-				continue
-			}
-			var err error
-			for {
-				for w.pingInflight.Load() > 0 || len(w.pingQueue) > 0 {
-					select {
-					case item := <-w.pingQueue:
-						flushPings(request.ctx, item, true)
-					default:
-						flushPings(request.ctx, pingBatchItem{}, false)
-						if w.pingInflight.Load() > 0 && len(w.pingQueue) == 0 {
-							runtime.Gosched()
-						}
-					}
-				}
-				if ferr := flushReports(request.ctx); ferr != nil && err == nil {
-					err = ferr
-				}
-				for w.reportInflight.Load() > 0 || len(w.queue) > 0 {
-					if ferr := flushReports(request.ctx); ferr != nil {
-						if err == nil {
-							err = ferr
-						}
-						break
-					}
-					if w.reportInflight.Load() > 0 && len(w.queue) == 0 {
-						runtime.Gosched()
-					}
-				}
-				w.mu.Lock()
-				idle := w.pingInflight.Load() == 0 && len(w.pingQueue) == 0 &&
-					w.reportInflight.Load() == 0 && len(w.queue) == 0
-				if idle {
-					close(w.done)
-					w.mu.Unlock()
-					break
-				}
-				w.mu.Unlock()
-				runtime.Gosched()
-			}
-			if err != nil {
-				logger.Errorf("metricstore", "failed to flush metric report batch during shutdown: %v", err)
-			}
-			request.done <- err
+		case <-w.stopCh:
+			shutdownFlush()
 			return
+		default:
+		}
+		select {
+		case <-w.stopCh:
+			shutdownFlush()
+			return
+		case request := <-w.requests:
+			pingErr := flushPings(request.ctx)
+			reportErr := flushReports(request.ctx)
+			request.done <- errors.Join(pingErr, reportErr)
+		case <-w.pingFlushNudge:
+			if err := flushPings(context.Background()); err != nil {
+				logger.Errorf("metricstore", "failed to flush metric ping batch: %v", err)
+			}
+		case <-pingTicker.C:
+			if err := flushPings(context.Background()); err != nil {
+				logger.Errorf("metricstore", "failed to flush metric ping batch: %v", err)
+			}
 		case <-w.flushNudge:
 			if err := flushReports(context.Background()); err != nil {
 				logger.Errorf("metricstore", "failed to flush metric report batch: %v", err)
 			}
-		case <-ticker.C:
+		case <-reportTicker.C:
 			if err := flushReports(context.Background()); err != nil {
 				logger.Errorf("metricstore", "failed to flush metric report batch: %v", err)
 			}
-		case item := <-w.pingQueue:
-			flushPings(context.Background(), item, true)
 		}
 	}
 }
 
-func drainPingQueue(queue <-chan pingBatchItem, limit int) []pingBatchItem {
+func drainQueue[T any](queue <-chan T, limit int) []T {
 	if limit <= 0 {
 		return nil
 	}
@@ -398,7 +409,7 @@ func drainPingQueue(queue <-chan pingBatchItem, limit int) []pingBatchItem {
 	if capacity > limit {
 		capacity = limit
 	}
-	items := make([]pingBatchItem, 0, capacity)
+	items := make([]T, 0, capacity)
 	for len(items) < limit {
 		select {
 		case item := <-queue:
@@ -410,46 +421,76 @@ func drainPingQueue(queue <-chan pingBatchItem, limit int) []pingBatchItem {
 	return items
 }
 
-func drainReportQueue(queue <-chan v2.Report, limit int) []v2.Report {
-	if limit <= 0 {
+func writePendingPings(ctx context.Context, pending *[]queuedPingRecord) error {
+	if len(*pending) == 0 {
 		return nil
 	}
-	capacity := len(queue)
-	if capacity == 0 {
-		return nil
-	}
-	if capacity > limit {
-		capacity = limit
-	}
-	reports := make([]v2.Report, 0, capacity)
-	for len(reports) < limit {
-		select {
-		case report := <-queue:
-			reports = append(reports, report)
-		default:
-			return reports
+	for len(*pending) > 0 {
+		batchSize := len(*pending)
+		if batchSize > pingBatchMaxFlushSize {
+			batchSize = pingBatchMaxFlushSize
 		}
+		chunk := (*pending)[:batchSize]
+		writeCtx, cancel := context.WithTimeout(ctx, reportBatchWriteTimeout)
+		err := writePingRecords(writeCtx, chunk)
+		cancel()
+		if err != nil && !errors.Is(err, ErrMetricWriteBlocked) {
+			if errors.Is(err, metric.ErrInvalidArgument) {
+				// Isolate invalid record(s) without discarding innocent clients or swallowing transient errors.
+				for i, item := range chunk {
+					itemCtx, itemCancel := context.WithTimeout(ctx, reportBatchWriteTimeout)
+					itemErr := writePingRecords(itemCtx, []queuedPingRecord{item})
+					itemCancel()
+					if itemErr == nil || errors.Is(itemErr, ErrMetricWriteBlocked) {
+						continue
+					}
+					if errors.Is(itemErr, metric.ErrInvalidArgument) {
+						logger.Errorf("metricstore", "dropping invalid metric ping record (client=%s task=%d): %v", item.record.Client, item.record.TaskId, itemErr)
+						continue
+					}
+					*pending = (*pending)[i:]
+					if len(*pending) > pingBatchQueueSize {
+						*pending = append([]queuedPingRecord(nil), (*pending)[len(*pending)-pingBatchQueueSize:]...)
+					}
+					return itemErr
+				}
+				*pending = (*pending)[batchSize:]
+				continue
+			}
+			// Cap retained backlog on persistent write errors so memory cannot grow unbounded.
+			if len(*pending) > pingBatchQueueSize {
+				*pending = append([]queuedPingRecord(nil), (*pending)[len(*pending)-pingBatchQueueSize:]...)
+			}
+			return err
+		}
+		*pending = (*pending)[batchSize:]
 	}
-	return reports
+	*pending = nil
+	return nil
 }
 
 func writePendingReports(ctx context.Context, pending *[]v2.Report) error {
 	if len(*pending) == 0 {
 		return nil
 	}
-	batchSize := len(*pending)
 	for len(*pending) > 0 {
-		if batchSize > len(*pending) {
-			batchSize = len(*pending)
+		batchSize := len(*pending)
+		if batchSize > reportBatchQueueSize {
+			batchSize = reportBatchQueueSize
 		}
 		writeCtx, cancel := context.WithTimeout(ctx, reportBatchWriteTimeout)
 		_, err := writeReportBatch(writeCtx, (*pending)[:batchSize])
 		cancel()
 		if err != nil {
+			// Cap retained backlog on persistent write errors so memory cannot grow unbounded.
+			if len(*pending) > reportBatchQueueSize {
+				*pending = append([]v2.Report(nil), (*pending)[len(*pending)-reportBatchQueueSize:]...)
+			}
 			return err
 		}
 		*pending = (*pending)[batchSize:]
 	}
+	*pending = nil
 	return nil
 }
 
@@ -457,28 +498,27 @@ func writeReportBatch(ctx context.Context, reports []v2.Report) ([]v2.Report, er
 	if len(reports) == 0 {
 		return nil, nil
 	}
-	filtered := reports[:0]
+	prepared := make([]v2.Report, 0, len(reports))
 	for _, report := range reports {
 		if !EntityWritesBlocked(report.UUID) {
-			filtered = append(filtered, report)
+			prepared = append(prepared, report)
 		}
 	}
-	reports = filtered
-	if len(reports) == 0 {
+	if len(prepared) == 0 {
 		return nil, nil
 	}
 	if err := storeOperations.AcquireShared(ctx); err != nil {
 		return nil, fmt.Errorf("wait for metric store operation before writing reports: %w", err)
 	}
 	defer storeOperations.ReleaseShared()
-	filtered = reports[:0]
-	for _, report := range reports {
+	active := prepared[:0]
+	for _, report := range prepared {
 		if !EntityWritesBlocked(report.UUID) {
-			filtered = append(filtered, report)
+			active = append(active, report)
 		}
 	}
-	reports = filtered
-	if len(reports) == 0 {
+	prepared = active
+	if len(prepared) == 0 {
 		return nil, nil
 	}
 
@@ -487,9 +527,7 @@ func writeReportBatch(ctx context.Context, reports []v2.Report) ([]v2.Report, er
 		return nil, fmt.Errorf("metric store not enabled")
 	}
 
-	prepared := make([]v2.Report, len(reports))
-	copy(prepared, reports)
-	points := make([]metric.Point, 0, len(reports)*20)
+	points := make([]metric.Point, 0, len(prepared)*20)
 	pendingStates := make(map[*reportTrafficState]reportTrafficValues)
 	for i, report := range prepared {
 		stateValue, _ := reportTrafficStates.LoadOrStore(report.UUID, &reportTrafficState{})
@@ -532,20 +570,31 @@ func writeReportBatch(ctx context.Context, reports []v2.Report) ([]v2.Report, er
 		}
 		elapsed := report.UpdatedAt.Sub(values.timestamp)
 		agentRestart := values.hasUptime && report.Uptime < values.uptime
+		carryPrevRate := elapsed > 0 && elapsed <= reportTrafficLongGapThreshold
+		effectiveUpRate := report.Network.Up
+		if carryPrevRate && values.lastUpRate > effectiveUpRate {
+			effectiveUpRate = values.lastUpRate
+		}
+		effectiveDownRate := report.Network.Down
+		if carryPrevRate && values.lastDownRate > effectiveDownRate {
+			effectiveDownRate = values.lastDownRate
+		}
 		trafficUp := int64(0)
 		if values.hasUp && !agentRestart {
-			trafficUp = ReportTrafficCounterDelta(report.Network.TotalUp, values.totalUp, report.Network.Up, elapsed)
+			trafficUp = ReportTrafficCounterDelta(report.Network.TotalUp, values.totalUp, effectiveUpRate, elapsed)
 		}
 		trafficDown := int64(0)
 		if values.hasDown && !agentRestart {
-			trafficDown = ReportTrafficCounterDelta(report.Network.TotalDown, values.totalDown, report.Network.Down, elapsed)
+			trafficDown = ReportTrafficCounterDelta(report.Network.TotalDown, values.totalDown, effectiveDownRate, elapsed)
 		}
 		points = append(points, reportMetricPoints(report, trafficUp, trafficDown)...)
 		values.timestamp = report.UpdatedAt
 		values.hasUp = true
 		values.totalUp = report.Network.TotalUp
+		values.lastUpRate = report.Network.Up
 		values.hasDown = true
 		values.totalDown = report.Network.TotalDown
+		values.lastDownRate = report.Network.Down
 		values.hasUptime = true
 		values.uptime = report.Uptime
 		pendingStates[state] = values
@@ -561,6 +610,38 @@ func writeReportBatch(ctx context.Context, reports []v2.Report) ([]v2.Report, er
 		state.mu.Unlock()
 	}
 	return prepared, nil
+}
+
+const maxDistinctGPUDeviceNamesPerEntity = 32
+
+var (
+	gpuDeviceNameCacheMu sync.Mutex
+	gpuDeviceNameCache   = make(map[string]map[string]struct{})
+)
+
+func boundedGPUDeviceName(entityID string, deviceIndex int, rawName string) string {
+	name := strings.TrimSpace(rawName)
+	if len(name) > 128 {
+		name = name[:128]
+	}
+	if name == "" {
+		return "gpu-" + strconv.Itoa(deviceIndex)
+	}
+	gpuDeviceNameCacheMu.Lock()
+	defer gpuDeviceNameCacheMu.Unlock()
+	seen := gpuDeviceNameCache[entityID]
+	if seen == nil {
+		seen = make(map[string]struct{}, 4)
+		gpuDeviceNameCache[entityID] = seen
+	}
+	if _, ok := seen[name]; ok {
+		return name
+	}
+	if len(seen) >= maxDistinctGPUDeviceNamesPerEntity {
+		return "gpu-" + strconv.Itoa(deviceIndex)
+	}
+	seen[name] = struct{}{}
+	return name
 }
 
 func reportMetricPoints(report v2.Report, trafficUp, trafficDown int64) []metric.Point {
@@ -589,7 +670,7 @@ func reportMetricPoints(report v2.Report, trafficUp, trafficDown int64) []metric
 	for deviceIndex, gpu := range report.GPU.DetailedInfo {
 		tags := map[string]string{
 			"device_index": strconv.Itoa(deviceIndex),
-			"device_name":  gpu.Name,
+			"device_name":  boundedGPUDeviceName(entityID, deviceIndex, gpu.Name),
 		}
 		points = append(points,
 			metric.Point{MetricName: MetricGPUMem, EntityID: entityID, Timestamp: ts, Value: float64(gpu.MemoryUsed), Tags: tags},
@@ -673,25 +754,43 @@ func ReportTrafficCounterDelta(current, previous, bytesPerSecond int64, elapsed 
 }
 
 func reportTrafficDeltaUpperBound(bytesPerSecond int64, elapsed time.Duration) int64 {
-	if bytesPerSecond < 0 {
+	if elapsed <= 0 {
 		return reportTrafficRateAllowance
 	}
-	seconds := int64((elapsed + time.Second - 1) / time.Second)
-	if seconds <= 0 || bytesPerSecond == 0 {
-		return reportTrafficRateAllowance
+	seconds := int64(elapsed / time.Second)
+	if elapsed%time.Second != 0 {
+		seconds++
 	}
-	if bytesPerSecond > math.MaxInt64/seconds {
-		return math.MaxInt64
+	rateBound := reportTrafficRateAllowance
+	if bytesPerSecond > 0 && seconds > 0 {
+		if bytesPerSecond > math.MaxInt64/seconds {
+			rateBound = math.MaxInt64
+		} else {
+			expected := bytesPerSecond * seconds
+			if expected > (math.MaxInt64-reportTrafficRateAllowance)/reportTrafficRateMultiplier {
+				rateBound = math.MaxInt64
+			} else {
+				rateBound = expected*reportTrafficRateMultiplier + reportTrafficRateAllowance
+			}
+		}
 	}
-	expected := bytesPerSecond * seconds
-	if expected > (math.MaxInt64-reportTrafficRateAllowance)/reportTrafficRateMultiplier {
-		return math.MaxInt64
+	if elapsed > reportTrafficLongGapThreshold && seconds > 0 {
+		gapBound := reportTrafficLongGapMaxAllowance
+		if seconds <= (reportTrafficLongGapMaxAllowance-reportTrafficRateAllowance)/reportTrafficLongGapBytesPerSec {
+			gapBound = seconds*reportTrafficLongGapBytesPerSec + reportTrafficRateAllowance
+		}
+		if gapBound > rateBound {
+			return gapBound
+		}
 	}
-	return expected*reportTrafficRateMultiplier + reportTrafficRateAllowance
+	return rateBound
 }
 
 func deleteReportTrafficState(entityID string) {
 	reportTrafficStates.Delete(entityID)
+	gpuDeviceNameCacheMu.Lock()
+	delete(gpuDeviceNameCache, entityID)
+	gpuDeviceNameCacheMu.Unlock()
 }
 
 func clearReportTrafficStates() {
@@ -699,4 +798,7 @@ func clearReportTrafficStates() {
 		reportTrafficStates.Delete(key)
 		return true
 	})
+	gpuDeviceNameCacheMu.Lock()
+	gpuDeviceNameCache = make(map[string]map[string]struct{})
+	gpuDeviceNameCacheMu.Unlock()
 }

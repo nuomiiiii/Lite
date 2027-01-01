@@ -1,7 +1,6 @@
 package requestscheme
 
 import (
-	"net"
 	"net/http"
 	"strings"
 )
@@ -19,44 +18,40 @@ func IsHTTPS(r *http.Request) bool {
 }
 
 // IsForwardedHTTPS reports whether a trusted local proxy marked the original
-// request as HTTPS, independently of the proxy-to-Komari transport.
+// request as HTTPS, independently of the proxy-to-Lite transport.
 func IsForwardedHTTPS(r *http.Request) bool {
-	return r != nil && isTrustedForwarder(r.RemoteAddr) && forwardedHTTPS(r.Header)
-}
-
-func isTrustedForwarder(remoteAddr string) bool {
-	host := strings.TrimSpace(remoteAddr)
-	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
-		host = parsedHost
-	}
-	host = strings.Trim(host, "[]")
-	ip := net.ParseIP(host)
-	return ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())
+	return r != nil && IsTrustedProxyAddr(r.RemoteAddr, true) && forwardedHTTPS(r.Header)
 }
 
 func forwardedHTTPS(header http.Header) bool {
-	if strings.EqualFold(lastForwardedValue(header.Get("X-Forwarded-Proto")), "https") {
-		return true
+	if proto := lastForwardedValues(header.Values("X-Forwarded-Proto")); proto != "" {
+		return strings.EqualFold(proto, "https")
 	}
-	if strings.EqualFold(lastForwardedValue(header.Get("X-Forwarded-Protocol")), "https") {
-		return true
+	if proto := lastForwardedValues(header.Values("X-Forwarded-Protocol")); proto != "" {
+		return strings.EqualFold(proto, "https")
 	}
-	if strings.EqualFold(lastForwardedValue(header.Get("X-Url-Scheme")), "https") {
-		return true
+	if scheme := lastForwardedValues(header.Values("X-Url-Scheme")); scheme != "" {
+		return strings.EqualFold(scheme, "https")
 	}
-	if strings.EqualFold(strings.TrimSpace(header.Get("X-Forwarded-Ssl")), "on") {
-		return true
+	if ssl := lastForwardedValues(header.Values("X-Forwarded-Ssl")); ssl != "" {
+		return strings.EqualFold(ssl, "on")
 	}
-	for _, forwarded := range strings.Split(header.Get("Forwarded"), ",") {
-		for _, part := range strings.Split(forwarded, ";") {
+	if last := lastForwardedValues(header.Values("Forwarded")); last != "" {
+		for _, part := range strings.Split(last, ";") {
 			key, value, ok := strings.Cut(part, "=")
-			if ok && strings.EqualFold(strings.TrimSpace(key), "proto") &&
-				strings.EqualFold(strings.Trim(strings.TrimSpace(value), `"`), "https") {
-				return true
+			if ok && strings.EqualFold(strings.TrimSpace(key), "proto") {
+				return strings.EqualFold(strings.Trim(strings.TrimSpace(value), `"`), "https")
 			}
 		}
 	}
 	return false
+}
+
+func lastForwardedValues(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	return lastForwardedValue(strings.Join(values, ","))
 }
 
 func lastForwardedValue(value string) string {

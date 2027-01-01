@@ -92,11 +92,11 @@ func adminGetDashboardAlertItems(_ context.Context, req *rpc.JsonRpcRequest) (an
 	case "resource":
 		summary = buildDashboardResourceAlerts(clientByID, reports)
 	case "latency_loss":
-		summary = buildDashboardLatencyAlerts(now, loc)
+		summary = buildDashboardLatencyAlerts(clientByID, now, loc)
 	case "traffic":
 		summary = buildDashboardTrafficAlerts(clientList, reports, now)
 	case "return_route":
-		summary = buildDashboardReturnRouteAlerts(now, loc)
+		summary = buildDashboardReturnRouteAlerts(clientByID, now, loc)
 	case "billing":
 		summary = buildDashboardBillingAlerts(clientList, now)
 	}
@@ -118,9 +118,9 @@ func buildDashboardAlerts(clientList []models.Client, now time.Time, loc *time.L
 	return dashboardAlertSummaries{
 		Resource:    buildDashboardResourceAlerts(clientByID, reports),
 		Offline:     buildDashboardOfflineAlerts(clientByID, now, loc),
-		LatencyLoss: buildDashboardLatencyAlerts(now, loc),
+		LatencyLoss: buildDashboardLatencyAlerts(clientByID, now, loc),
 		Traffic:     buildDashboardTrafficAlerts(clientList, reports, now),
-		ReturnRoute: buildDashboardReturnRouteAlerts(now, loc),
+		ReturnRoute: buildDashboardReturnRouteAlerts(clientByID, now, loc),
 		Billing:     buildDashboardBillingAlerts(clientList, now),
 	}
 }
@@ -207,7 +207,7 @@ func dashboardResourceValue(report *v2.Report, client models.Client, metricName 
 
 func buildDashboardOfflineAlerts(clientByID map[string]models.Client, now time.Time, loc *time.Location) dashboardAlertSummary {
 	var notifications []models.OfflineNotification
-	if err := dbcore.GetDBInstance().Where("enable = ?", true).Find(&notifications).Error; err != nil {
+	if err := dbcore.GetReadDBInstance().Where("enable = ?", true).Find(&notifications).Error; err != nil {
 		return dashboardAlertSummary{Error: err.Error()}
 	}
 	online := make(map[string]struct{})
@@ -238,23 +238,24 @@ func buildDashboardOfflineAlerts(clientByID map[string]models.Client, now time.T
 	return result
 }
 
-func buildDashboardLatencyAlerts(now time.Time, loc *time.Location) dashboardAlertSummary {
+func buildDashboardLatencyAlerts(clientByID map[string]models.Client, now time.Time, loc *time.Location) dashboardAlertSummary {
 	var notifications []models.PingLossNotification
-	if err := dbcore.GetDBInstance().Preload("ClientInfo").Preload("Task").Where("enable = ?", true).Find(&notifications).Error; err != nil {
+	if err := dbcore.GetReadDBInstance().Preload("Task").Where("enable = ?", true).Find(&notifications).Error; err != nil {
 		return dashboardAlertSummary{Error: err.Error()}
 	}
 	result := dashboardAlertSummary{}
 	affected := make(map[string]struct{})
 	for _, notification := range notifications {
+		nodeName := clientByID[notification.Client].Name
 		if notification.LossEnabled && notification.AlertActive {
 			result.Current++
 			affected[notification.Client] = struct{}{}
 			result.Items = append(result.Items, dashboardAlertAffectedItem{
 				Kind: "latency_loss", Title: "丢包异常", NodeUUID: notification.Client,
-				NodeName: notification.ClientInfo.Name, TaskID: notification.TaskId, TaskName: notification.Task.Name,
+				NodeName: nodeName, TaskID: notification.TaskId, TaskName: notification.Task.Name,
 			})
 			if notification.LastNotified != nil {
-				setDashboardLatest(&result, "丢包异常", notification.ClientInfo.Name, notification.Client,
+				setDashboardLatest(&result, "丢包异常", nodeName, notification.Client,
 					notification.TaskId, notification.Task.Name, *notification.LastNotified)
 			}
 		} else if notification.LossEnabled && notification.LastNotified != nil && sameDashboardDay(*notification.LastNotified, now, loc) {
@@ -270,10 +271,10 @@ func buildDashboardLatencyAlerts(now time.Time, loc *time.Location) dashboardAle
 			affected[notification.Client] = struct{}{}
 			result.Items = append(result.Items, dashboardAlertAffectedItem{
 				Kind: "latency_loss", Title: title, NodeUUID: notification.Client,
-				NodeName: notification.ClientInfo.Name, TaskID: notification.TaskId, TaskName: notification.Task.Name,
+				NodeName: nodeName, TaskID: notification.TaskId, TaskName: notification.Task.Name,
 			})
 			if notification.LatencyLastNotified != nil {
-				setDashboardLatest(&result, title, notification.ClientInfo.Name, notification.Client,
+				setDashboardLatest(&result, title, nodeName, notification.Client,
 					notification.TaskId, notification.Task.Name, *notification.LatencyLastNotified)
 			}
 		} else if notification.LatencyEnabled && notification.LatencyLastNotified != nil && sameDashboardDay(*notification.LatencyLastNotified, now, loc) {
@@ -308,16 +309,19 @@ func buildDashboardTrafficAlerts(clientList []models.Client, reports map[string]
 			continue
 		}
 		report := reports[client.UUID]
-		if report == nil {
+		calUsage, hasCalibrated := calibrated[client.UUID]
+		if report == nil && !hasCalibrated {
 			continue
 		}
 		limit, limitType := clients.EffectiveTrafficLimit(client, now)
 		if limit <= 0 {
 			continue
 		}
-		usage := trafficledger.Usage{Up: report.Network.TotalUp, Down: report.Network.TotalDown}
-		if value, ok := calibrated[client.UUID]; ok {
-			usage = value
+		var usage trafficledger.Usage
+		if hasCalibrated {
+			usage = calUsage
+		} else {
+			usage = trafficledger.Usage{Up: report.Network.TotalUp, Down: report.Network.TotalDown}
 		}
 		used := trafficledger.BillableUsage(limitType, usage.Up, usage.Down)
 		percent := float64(used) / float64(limit) * 100
@@ -330,39 +334,31 @@ func buildDashboardTrafficAlerts(clientList []models.Client, reports map[string]
 		result.Items = append(result.Items, dashboardAlertAffectedItem{
 			Kind: "traffic", Title: title, NodeUUID: client.UUID, NodeName: client.Name,
 		})
-		setDashboardLatest(&result, title, client.Name, client.UUID, 0, "", report.UpdatedAt)
+		if report != nil {
+			setDashboardLatest(&result, title, client.Name, client.UUID, 0, "", report.UpdatedAt)
+		}
 	}
 	return result
 }
 
-func buildDashboardReturnRouteAlerts(now time.Time, loc *time.Location) dashboardAlertSummary {
-	summary, err := tasks.GetReturnRouteSummary()
-	if err != nil {
-		return dashboardAlertSummary{Error: err.Error()}
-	}
-	result := dashboardAlertSummary{Current: int(summary.Switched)}
-	db := dbcore.GetDBInstance()
-	if err := db.Table("return_route_statuses").
-		Select("COUNT(DISTINCT return_route_tasks.client)").
-		Joins("JOIN return_route_tasks ON return_route_tasks.id = return_route_statuses.task_id").
-		Where("return_route_tasks.enabled = ? AND return_route_statuses.state = ?", true, "switched").
-		Scan(&result.AffectedNodes).Error; err != nil {
-		result.Error = err.Error()
-	}
+func buildDashboardReturnRouteAlerts(clientByID map[string]models.Client, now time.Time, loc *time.Location) dashboardAlertSummary {
+	result := dashboardAlertSummary{}
+	db := dbcore.GetReadDBInstance()
 	var switchedTasks []models.ReturnRouteTask
 	switchedTaskIDs := db.Model(&models.ReturnRouteStatus{}).Select("task_id").Where("state = ?", "switched")
-	if err := db.Preload("ClientInfo").Where("enabled = ? AND id IN (?)", true, switchedTaskIDs).Order("id ASC").Find(&switchedTasks).Error; err != nil {
-		if result.Error == "" {
-			result.Error = err.Error()
-		}
+	if err := db.Where("enabled = ? AND id IN (?)", true, switchedTaskIDs).Order("id ASC").Find(&switchedTasks).Error; err != nil {
+		result.Error = err.Error()
 	} else {
+		affected := make(map[string]struct{}, len(switchedTasks))
 		for _, task := range switchedTasks {
+			affected[task.Client] = struct{}{}
 			result.Items = append(result.Items, dashboardAlertAffectedItem{
 				Kind: "return_route", Title: task.Name, NodeUUID: task.Client,
-				NodeName: task.ClientInfo.Name, TaskID: task.Id, TaskName: task.Name,
+				NodeName: clientByID[task.Client].Name, TaskID: task.Id, TaskName: task.Name,
 			})
 		}
 		result.Current = len(result.Items)
+		result.AffectedNodes = len(affected)
 	}
 	dayStart := dashboardDay(now, loc).UTC()
 	dayEnd := dashboardDay(now, loc).AddDate(0, 0, 1).UTC()

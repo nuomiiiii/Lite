@@ -2,6 +2,7 @@ package admin
 
 import (
 	"archive/zip"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,11 +31,12 @@ import (
 )
 
 const (
-	maxThemeArchiveFiles  = 10000
-	maxThemeArchiveSize   = themehttp.MaxArchive
-	maxThemeFileSize      = 128 << 20
-	maxThemeExtractedSize = 512 << 20
-	maxThemeManifestSize  = 1 << 20
+	maxThemeArchiveFiles       = 10000
+	maxThemeArchiveSize        = themehttp.MaxArchive
+	maxThemeFileSize           = 128 << 20
+	maxThemeExtractedSize      = 512 << 20
+	maxThemeManifestSize       = 1 << 20
+	maxThemeGzipExpandedBytes  = 16 << 20
 )
 
 var (
@@ -290,13 +292,34 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 	}
 	defer os.RemoveAll(stageDir)
 
+	absStageDir, err := filepath.Abs(stageDir)
+	if err != nil {
+		return themeInfo, fmt.Errorf("解析主题暂存目录失败: %v", err)
+	}
+
 	hasIndex := false
+	var extractedTotal int64
 	for _, f := range r.File {
-		cleanName := zipEntryCleanName(f.Name)
-		if cleanName == "." || filepath.IsAbs(cleanName) || cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(os.PathSeparator)) {
+		if strings.HasPrefix(f.Name, "/") || strings.HasPrefix(f.Name, `\`) {
 			return themeInfo, fmt.Errorf("主题文件包含不安全路径: %s", f.Name)
 		}
-		targetPath := filepath.Join(stageDir, cleanName)
+		cleanName := zipEntryCleanName(f.Name)
+		if cleanName == "." || filepath.IsAbs(cleanName) || filepath.VolumeName(cleanName) != "" ||
+			cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(os.PathSeparator)) {
+			return themeInfo, fmt.Errorf("主题文件包含不安全路径: %s", f.Name)
+		}
+		if f.Mode()&os.ModeSymlink != 0 {
+			return themeInfo, fmt.Errorf("主题压缩包不允许包含符号链接: %s", f.Name)
+		}
+		targetPath := filepath.Join(absStageDir, cleanName)
+		absTarget, err := filepath.Abs(targetPath)
+		if err != nil {
+			return themeInfo, fmt.Errorf("主题文件路径无效: %s", f.Name)
+		}
+		rel, relErr := filepath.Rel(absStageDir, absTarget)
+		if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+			return themeInfo, fmt.Errorf("主题文件包含不安全路径: %s", f.Name)
+		}
 		if cleanName == filepath.Join("dist", "index.html") {
 			hasIndex = true
 		}
@@ -312,7 +335,7 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 			return themeInfo, fmt.Errorf("创建目录失败: %v", err)
 		}
 
-		// 解压文件
+		// 解压文件（按实际解压字节上限强限制，防止伪造 ZIP 头大小的压缩炸弹）
 		rc, err := f.Open()
 		if err != nil {
 			return themeInfo, fmt.Errorf("打开压缩文件失败: %v", err)
@@ -324,12 +347,35 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 			return themeInfo, fmt.Errorf("创建文件失败: %v", err)
 		}
 
-		_, err = io.Copy(outFile, rc)
-		outFile.Close()
+		remainingTotal := int64(maxThemeExtractedSize) - extractedTotal
+		fileLimit := int64(maxThemeFileSize)
+		if remainingTotal < fileLimit {
+			fileLimit = remainingTotal
+		}
+		if fileLimit < 0 {
+			fileLimit = 0
+		}
+		written, err := io.Copy(outFile, io.LimitReader(rc, fileLimit+1))
+		closeErr := outFile.Close()
 		rc.Close()
 
 		if err != nil {
 			return themeInfo, fmt.Errorf("解压文件失败: %v", err)
+		}
+		if closeErr != nil {
+			return themeInfo, fmt.Errorf("关闭解压文件失败: %v", closeErr)
+		}
+		if written > int64(maxThemeFileSize) {
+			return themeInfo, fmt.Errorf("主题文件 %s 超过 %d 字节限制", f.Name, maxThemeFileSize)
+		}
+		extractedTotal += written
+		if extractedTotal > int64(maxThemeExtractedSize) {
+			return themeInfo, fmt.Errorf("主题解压后总大小超过 %d 字节限制", maxThemeExtractedSize)
+		}
+		if strings.HasSuffix(strings.ToLower(cleanName), ".gz") {
+			if err := validateThemeGzipAsset(absTarget, f.Name); err != nil {
+				return themeInfo, err
+			}
 		}
 	}
 	if !hasIndex {
@@ -390,6 +436,29 @@ func validateThemeArchive(files []*zip.File) error {
 // paths so Linux Docker can install themes packed by Compress-Archive.
 func zipEntryCleanName(name string) string {
 	return filepath.Clean(filepath.FromSlash(strings.ReplaceAll(name, `\`, "/")))
+}
+
+// validateThemeGzipAsset verifies precompressed .gz files inside uploaded themes
+// are valid gzip streams within maxThemeGzipExpandedBytes to prevent gzip bombs.
+func validateThemeGzipAsset(path, displayName string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("检查主题压缩资源 %s 失败: %v", displayName, err)
+	}
+	defer f.Close()
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		return fmt.Errorf("主题压缩资源 %s 格式无效", displayName)
+	}
+	defer gr.Close()
+	n, err := io.Copy(io.Discard, io.LimitReader(gr, maxThemeGzipExpandedBytes+1))
+	if err != nil {
+		return fmt.Errorf("主题压缩资源 %s 解压失败", displayName)
+	}
+	if n > maxThemeGzipExpandedBytes {
+		return fmt.Errorf("主题压缩资源 %s 解压后超过 %d 字节限制", displayName, maxThemeGzipExpandedBytes)
+	}
+	return nil
 }
 
 func zipThemeManifest(files []*zip.File) *zip.File {

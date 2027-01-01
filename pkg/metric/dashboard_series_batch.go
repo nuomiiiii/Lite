@@ -354,7 +354,7 @@ func dashboardBatchBounds(series []dashboardBatchSeries, span func(dashboardBatc
 	return lower, upper, found
 }
 
-func (s *Store) foldSQLiteV4DashboardRawBatch(ctx context.Context, q querier, series []dashboardBatchSeries, plans []dashboardBatchPlan) error {
+func (s *Store) foldSQLiteV4DashboardRawBatch(ctx context.Context, tx *sql.Tx, series []dashboardBatchSeries, plans []dashboardBatchPlan) error {
 	rawSeries := series[:0]
 	for _, item := range series {
 		if plans[item.queryIndex].raw != nil {
@@ -367,14 +367,14 @@ func (s *Store) foldSQLiteV4DashboardRawBatch(ctx context.Context, q querier, se
 			end = len(rawSeries)
 		}
 		batch := rawSeries[start:end]
-		if err := s.foldSQLiteV4DashboardRawBatchChunk(ctx, q, batch, plans); err != nil {
+		if err := s.foldSQLiteV4DashboardRawBatchChunk(ctx, tx, batch, plans); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Store) foldSQLiteV4DashboardRawBatchChunk(ctx context.Context, q querier, batch []dashboardBatchSeries, plans []dashboardBatchPlan) error {
+func (s *Store) foldSQLiteV4DashboardRawBatchChunk(ctx context.Context, tx *sql.Tx, batch []dashboardBatchSeries, plans []dashboardBatchPlan) error {
 	spanFor := func(item dashboardBatchSeries) (dashboardBatchSpan, bool) {
 		span := plans[item.queryIndex].raw
 		if span == nil {
@@ -391,7 +391,7 @@ func (s *Store) foldSQLiteV4DashboardRawBatchChunk(ctx context.Context, q querie
 
 	hotMinimum := make(map[int64]int64)
 	hotArgs := append(append([]any{}, seriesArgs...), lower, upper)
-	hotMinRows, err := q.QueryContext(ctx, fmt.Sprintf(
+	hotMinRows, err := tx.QueryContext(ctx, fmt.Sprintf(
 		`SELECT series_id, MIN(ts_nano) FROM %s WHERE series_id IN (%s) AND ts_nano >= ? AND ts_nano <= ? GROUP BY series_id`,
 		s.tables.pointValues, seriesWhere), hotArgs...)
 	if err != nil {
@@ -415,28 +415,30 @@ func (s *Store) foldSQLiteV4DashboardRawBatchChunk(ctx context.Context, q querie
 
 	overlapping := make(map[int64]struct{})
 	blockArgs := append(append([]any{}, seriesArgs...), lower, upper)
-	blockMaxRows, err := q.QueryContext(ctx, fmt.Sprintf(
-		`SELECT series_id, MAX(end_nano) FROM %s WHERE series_id IN (%s) AND end_nano >= ? AND start_nano <= ? GROUP BY series_id`,
-		s.tables.pointBlocks, seriesWhere), blockArgs...)
-	if err != nil {
-		return err
-	}
-	for blockMaxRows.Next() {
-		var seriesID, maximum int64
-		if err := blockMaxRows.Scan(&seriesID, &maximum); err != nil {
+	if len(hotMinimum) > 0 {
+		blockMaxRows, err := tx.QueryContext(ctx, fmt.Sprintf(
+			`SELECT series_id, MAX(end_nano) FROM %s WHERE series_id IN (%s) AND end_nano >= ? AND start_nano <= ? GROUP BY series_id`,
+			s.tables.pointBlocks, seriesWhere), blockArgs...)
+		if err != nil {
+			return err
+		}
+		for blockMaxRows.Next() {
+			var seriesID, maximum int64
+			if err := blockMaxRows.Scan(&seriesID, &maximum); err != nil {
+				_ = blockMaxRows.Close()
+				return err
+			}
+			if minimum, ok := hotMinimum[seriesID]; ok && maximum >= minimum {
+				overlapping[seriesID] = struct{}{}
+			}
+		}
+		if err := blockMaxRows.Err(); err != nil {
 			_ = blockMaxRows.Close()
 			return err
 		}
-		if minimum, ok := hotMinimum[seriesID]; ok && maximum >= minimum {
-			overlapping[seriesID] = struct{}{}
+		if err := blockMaxRows.Close(); err != nil {
+			return err
 		}
-	}
-	if err := blockMaxRows.Err(); err != nil {
-		_ = blockMaxRows.Close()
-		return err
-	}
-	if err := blockMaxRows.Close(); err != nil {
-		return err
 	}
 
 	hotOverrides := make(map[sqliteV4PointKey]struct{})
@@ -449,7 +451,7 @@ func (s *Store) foldSQLiteV4DashboardRawBatchChunk(ctx context.Context, q querie
 		}
 		overlapWhere, overlapArgs := dashboardBatchSeriesClause(overlap)
 		overlapArgs = append(overlapArgs, lower, upper)
-		rows, err := q.QueryContext(ctx, fmt.Sprintf(
+		rows, err := tx.QueryContext(ctx, fmt.Sprintf(
 			`SELECT series_id, ts_nano FROM %s WHERE series_id IN (%s) AND ts_nano >= ? AND ts_nano <= ?`,
 			s.tables.pointValues, overlapWhere), overlapArgs...)
 		if err != nil {
@@ -491,9 +493,9 @@ func (s *Store) foldSQLiteV4DashboardRawBatchChunk(ctx context.Context, q querie
 		bucket.addMetricPoint(item.series.metricName, value, timestamp)
 	}
 
-	blockRows, err := q.QueryContext(ctx, fmt.Sprintf(
+	blockRows, err := tx.QueryContext(ctx, fmt.Sprintf(
 		`SELECT b.series_id, b.start_nano, b.end_nano, b.point_count, b.codec, b.checksum, b.payload,
-		        b.axis_id, a.codec, a.checksum, a.payload
+		        b.axis_id, a.codec, a.checksum
 		 FROM %s AS b LEFT JOIN %s AS a ON a.id = b.axis_id
 		 WHERE b.series_id IN (%s) AND b.end_nano >= ? AND b.start_nano <= ?`,
 		s.tables.pointBlocks, s.tables.pointAxes, seriesWhere), blockArgs...)
@@ -506,13 +508,12 @@ func (s *Store) foldSQLiteV4DashboardRawBatchChunk(ctx context.Context, q querie
 		var checksum int64
 		var payload []byte
 		var axisID, axisCodec, axisChecksum sql.NullInt64
-		var axisPayload []byte
-		if err := blockRows.Scan(&seriesID, &blockStart, &blockEnd, &count, &codec, &checksum, &payload, &axisID, &axisCodec, &axisChecksum, &axisPayload); err != nil {
+		if err := blockRows.Scan(&seriesID, &blockStart, &blockEnd, &count, &codec, &checksum, &payload, &axisID, &axisCodec, &axisChecksum); err != nil {
 			_ = blockRows.Close()
 			return err
 		}
-		first, last, err := s.visitSQLiteDashboardPointBlock(ctx, codec, count, uint32(checksum), payload,
-			axisID, axisCodec, axisChecksum, axisPayload, func(timestamp int64, valueBits uint64) error {
+		first, last, err := s.visitSQLiteDashboardPointBlockTx(ctx, tx, codec, count, uint32(checksum), payload,
+			axisID, axisCodec, axisChecksum, func(timestamp int64, valueBits uint64) error {
 				item := seriesByID[seriesID]
 				span, _ := spanFor(item)
 				if timestamp < span.lower || timestamp > span.upper {
@@ -541,7 +542,7 @@ func (s *Store) foldSQLiteV4DashboardRawBatchChunk(ctx context.Context, q querie
 		return err
 	}
 
-	hotRows, err := q.QueryContext(ctx, fmt.Sprintf(
+	hotRows, err := tx.QueryContext(ctx, fmt.Sprintf(
 		`SELECT series_id, ts_nano, value FROM %s WHERE series_id IN (%s) AND ts_nano >= ? AND ts_nano <= ?`,
 		s.tables.pointValues, seriesWhere), hotArgs...)
 	if err != nil {
@@ -567,7 +568,7 @@ func (s *Store) foldSQLiteV4DashboardRawBatchChunk(ctx context.Context, q querie
 	return hotRows.Close()
 }
 
-func (s *Store) foldSQLiteV4DashboardRollupBatch(ctx context.Context, q querier, series []dashboardBatchSeries, plans []dashboardBatchPlan, resolution int64) error {
+func (s *Store) foldSQLiteV4DashboardRollupBatch(ctx context.Context, tx *sql.Tx, series []dashboardBatchSeries, plans []dashboardBatchPlan, resolution int64) error {
 	rollupSeries := make([]dashboardBatchSeries, 0, len(series))
 	for _, item := range series {
 		if _, ok := plans[item.queryIndex].rollups[resolution]; ok {
@@ -579,14 +580,14 @@ func (s *Store) foldSQLiteV4DashboardRollupBatch(ctx context.Context, q querier,
 		if end > len(rollupSeries) {
 			end = len(rollupSeries)
 		}
-		if err := s.foldSQLiteV4DashboardRollupBatchChunk(ctx, q, rollupSeries[start:end], plans, resolution); err != nil {
+		if err := s.foldSQLiteV4DashboardRollupBatchChunk(ctx, tx, rollupSeries[start:end], plans, resolution); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Store) foldSQLiteV4DashboardRollupBatchChunk(ctx context.Context, q querier, batch []dashboardBatchSeries, plans []dashboardBatchPlan, resolution int64) error {
+func (s *Store) foldSQLiteV4DashboardRollupBatchChunk(ctx context.Context, tx *sql.Tx, batch []dashboardBatchSeries, plans []dashboardBatchPlan, resolution int64) error {
 	spanFor := func(item dashboardBatchSeries) (dashboardBatchSpan, bool) {
 		span, ok := plans[item.queryIndex].rollups[resolution]
 		return span, ok
@@ -630,7 +631,7 @@ func (s *Store) foldSQLiteV4DashboardRollupBatchChunk(ctx context.Context, q que
 	}
 
 	hotArgs := append(append([]any{}, seriesArgs...), resolution, lower, upper)
-	hotRows, err := q.QueryContext(ctx, fmt.Sprintf(
+	hotRows, err := tx.QueryContext(ctx, fmt.Sprintf(
 		`SELECT series_id, bucket_nano, count, loss_count, sum, sum_sq, min_val, max_val,
 		        first_val, first_ts, last_val, last_ts
 		 FROM %s WHERE series_id IN (%s) AND resolution_nano = ? AND bucket_nano >= ? AND bucket_nano <= ?
@@ -671,9 +672,9 @@ func (s *Store) foldSQLiteV4DashboardRollupBatchChunk(ctx context.Context, q que
 	}
 
 	blockArgs := append(append([]any{}, seriesArgs...), resolution, lower, upper)
-	blockRows, err := q.QueryContext(ctx, fmt.Sprintf(
+	blockRows, err := tx.QueryContext(ctx, fmt.Sprintf(
 		`SELECT b.series_id, b.start_nano, b.end_nano, b.bucket_count, b.codec, b.checksum, b.payload,
-		        b.axis_id, a.codec, a.checksum, a.payload
+		        b.axis_id, a.codec, a.checksum
 		 FROM %s AS b LEFT JOIN %s AS a ON a.id = b.axis_id
 		 WHERE b.series_id IN (%s) AND b.resolution_nano = ? AND b.end_nano >= ? AND b.start_nano <= ?
 		 ORDER BY b.series_id, b.start_nano`,
@@ -684,17 +685,17 @@ func (s *Store) foldSQLiteV4DashboardRollupBatchChunk(ctx context.Context, q que
 	for blockRows.Next() {
 		var seriesID, blockStart, blockEnd, checksum int64
 		var count, codec int
-		var payload, axisPayload []byte
+		var payload []byte
 		var axisID, axisCodec, axisChecksum sql.NullInt64
 		if err := blockRows.Scan(&seriesID, &blockStart, &blockEnd, &count, &codec, &checksum, &payload,
-			&axisID, &axisCodec, &axisChecksum, &axisPayload); err != nil {
+			&axisID, &axisCodec, &axisChecksum); err != nil {
 			_ = blockRows.Close()
 			return err
 		}
 		item := seriesByID[seriesID]
 		span, _ := spanFor(item)
-		first, last, err := s.visitSQLiteDashboardRollupBlock(ctx, codec, count, uint32(checksum), payload,
-			axisID, axisCodec, axisChecksum, axisPayload, func(record sqliteV4RollupRecord) error {
+		first, last, err := s.visitSQLiteDashboardRollupBlockTx(ctx, tx, codec, count, uint32(checksum), payload,
+			axisID, axisCodec, axisChecksum, func(record sqliteV4RollupRecord) error {
 				if record.bucketNano < span.lower || record.bucketNano > span.upper {
 					return nil
 				}

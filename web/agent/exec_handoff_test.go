@@ -52,7 +52,7 @@ func TestDirectSendMarkSurvivesUntilRemove(t *testing.T) {
 	if event.ID == "" {
 		t.Fatal("event was not queued")
 	}
-	markV2EventHandedOff(uuid, event.ID)
+	MarkV2EventHandedOff(uuid, event.ID)
 	removed := RemoveExecEventsByTaskIDs([]string{taskID})
 	if len(removed) != 1 || !removed[0].Event.HandedOff {
 		t.Fatalf("sent copy = %+v", removed)
@@ -81,8 +81,15 @@ func TestExpiredHandedOffExecDoesNotFinish(t *testing.T) {
 	if handed.ID == "" || plain.ID == "" || mcp.ID == "" {
 		t.Fatal("events were not queued")
 	}
-	markV2EventHandedOff(handedUUID, handed.ID)
-	markV2EventHandedOff(mcpUUID, mcp.ID)
+	MarkV2EventHandedOff(handedUUID, handed.ID)
+	undeliveredMCPUUID := "undelivered-mcp-node-" + t.Name()
+	undeliveredMCP := EnqueueV2Event(undeliveredMCPUUID, v2.MethodAgentMCPExec, v2.MCPExecParams{
+		TaskID: "mcp-undelivered-task",
+	})
+	if undeliveredMCP.ID == "" {
+		t.Fatal("failed to enqueue undelivered mcp event")
+	}
+	MarkV2EventHandedOff(mcpUUID, mcp.ID)
 	expireQueue := func(uuid string) {
 		v2EventMu.Lock()
 		defer v2EventMu.Unlock()
@@ -94,6 +101,7 @@ func TestExpiredHandedOffExecDoesNotFinish(t *testing.T) {
 	expireQueue(handedUUID)
 	expireQueue(plainUUID)
 	expireQueue(mcpUUID)
+	expireQueue(undeliveredMCPUUID)
 	SweepExpiredV2Events()
 
 	seen := map[string]int{}
@@ -106,10 +114,13 @@ func TestExpiredHandedOffExecDoesNotFinish(t *testing.T) {
 	if seen[plainUUID+"/plain-task"] != 1 {
 		t.Fatalf("undelivered exec expiry calls = %d", seen[plainUUID+"/plain-task"])
 	}
-	if seen[mcpUUID+"/mcp-task"] != 1 {
-		t.Fatalf("mcp expiry calls = %d", seen[mcpUUID+"/mcp-task"])
+	if seen[mcpUUID+"/mcp-task"] != 0 {
+		t.Fatalf("handed-off mcp exec was prematurely finished by queue TTL: %d", seen[mcpUUID+"/mcp-task"])
 	}
-	if left := RemoveExecEventsByTaskIDs([]string{"handed-task", "plain-task", "mcp-task"}); len(left) != 0 {
+	if seen[undeliveredMCPUUID+"/mcp-undelivered-task"] != 1 {
+		t.Fatalf("undelivered mcp expiry calls = %d, want 1", seen[undeliveredMCPUUID+"/mcp-undelivered-task"])
+	}
+	if left := RemoveExecEventsByTaskIDs([]string{"handed-task", "plain-task", "mcp-task", "mcp-undelivered-task"}); len(left) != 0 {
 		t.Fatalf("expired copies stayed queued: %+v", left)
 	}
 }

@@ -116,6 +116,8 @@ func WriteMCPTerminal(sessionID string, data []byte) error {
 		return errors.New("terminal is not ready")
 	}
 	session.touch(time.Now())
+	session.agentWriteMu.Lock()
+	defer session.agentWriteMu.Unlock()
 	return agent.WriteMessage(websocket.BinaryMessage, data)
 }
 
@@ -135,6 +137,8 @@ func ResizeMCPTerminal(sessionID string, cols, rows int) error {
 		return nil
 	}
 	payload, _ := json.Marshal(map[string]any{"type": "resize", "cols": cols, "rows": rows})
+	session.agentWriteMu.Lock()
+	defer session.agentWriteMu.Unlock()
 	return agent.WriteMessage(websocket.TextMessage, payload)
 }
 

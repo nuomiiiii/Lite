@@ -107,6 +107,7 @@ func UploadAccountAvatar(c *gin.Context) {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to save avatar")
 		return
 	}
+	accounts.InvalidateUserCache(uuidStr)
 	if previous != "" && previous != version {
 		_ = os.Remove(avatarPath(uuidStr, previous))
 	}
@@ -156,6 +157,7 @@ func DeleteAccountAvatar(c *gin.Context) {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to reset avatar")
 		return
 	}
+	accounts.InvalidateUserCache(uuidStr)
 	if user.AvatarVersion != "" {
 		_ = os.Remove(avatarPath(uuidStr, user.AvatarVersion))
 	}
@@ -164,12 +166,17 @@ func DeleteAccountAvatar(c *gin.Context) {
 }
 
 func normalizeAvatarPNG(data []byte) ([]byte, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width < 1 || cfg.Height < 1 || cfg.Width > avatarMaxPixels/cfg.Height {
+		return nil, errInvalidAvatar
+	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, errInvalidAvatar
 	}
 	bounds := img.Bounds()
-	if bounds.Dx()*bounds.Dy() > avatarMaxPixels || bounds.Dx() < 1 || bounds.Dy() < 1 {
+	w, h := bounds.Dx(), bounds.Dy()
+	if w < 1 || h < 1 || w > avatarMaxPixels/h {
 		return nil, errInvalidAvatar
 	}
 	dst := scaleAvatar(img, avatarOutputSize)
@@ -187,9 +194,9 @@ func scaleAvatar(src image.Image, size int) *image.RGBA {
 	dst := image.NewRGBA(image.Rect(0, 0, size, size))
 	bounds := src.Bounds()
 	for y := 0; y < size; y++ {
-		sy := bounds.Min.Y + y*bounds.Dy()/size
+		sy := bounds.Min.Y + int(int64(y)*int64(bounds.Dy())/int64(size))
 		for x := 0; x < size; x++ {
-			sx := bounds.Min.X + x*bounds.Dx()/size
+			sx := bounds.Min.X + int(int64(x)*int64(bounds.Dx())/int64(size))
 			dst.Set(x, y, src.At(sx, sy))
 		}
 	}

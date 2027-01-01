@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"os"
@@ -20,14 +21,22 @@ import (
 
 func UpdateUser(c *gin.Context) {
 	var req struct {
-		Uuid     string  `json:"uuid" binding:"required"`
-		Name     *string `json:"username"`
-		Password *string `json:"password"`
-		SsoType  *string `json:"sso_type"`
-		TwoFa    string  `json:"2fa_code"`
+		Uuid       string          `json:"uuid" binding:"required"`
+		Name       *string         `json:"username"`
+		Password   *string         `json:"password"`
+		SsoType    *string         `json:"sso_type"`
+		TwoFa      string          `json:"2fa_code"`
+		CeremonyID string          `json:"ceremony_id"`
+		Credential json.RawMessage `json:"credential"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		api.RespondError(c, 400, "Invalid or missing request body: "+err.Error())
+		return
+	}
+	currentUUID, _ := c.Get("uuid")
+	currentUUIDStr, _ := currentUUID.(string)
+	if currentUUIDStr == "" || req.Uuid != currentUUIDStr {
+		api.RespondError(c, http.StatusForbidden, "Cannot modify another user account")
 		return
 	}
 	if req.Password == nil && req.Name == nil {
@@ -46,8 +55,13 @@ func UpdateUser(c *gin.Context) {
 	}
 	if req.Password != nil {
 		c.Set("2fa_code", req.TwoFa)
+		api.SetSensitivePasskey(c, req.CeremonyID, req.Credential)
 		if err := api.VerifySensitive2FA(c); err != nil {
-			api.RespondError(c, 401, err.Error())
+			status := http.StatusUnauthorized
+			if api.IsSensitive2FARateLimited(err) {
+				status = http.StatusTooManyRequests
+			}
+			api.RespondError(c, status, err.Error())
 			return
 		}
 	}

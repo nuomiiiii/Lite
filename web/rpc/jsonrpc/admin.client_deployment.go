@@ -49,6 +49,9 @@ func adminGetClientDeploymentProfile(_ context.Context, req *rpc.JsonRpcRequest)
 }
 
 func adminSaveClientDeploymentProfile(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	if err := denyAPIKey(ctx); err != nil {
+		return nil, err
+	}
 	var params struct {
 		UUID    string                    `json:"uuid"`
 		Profile clients.DeploymentProfile `json:"profile"`

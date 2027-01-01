@@ -9,6 +9,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/nuomiiiii/lite/database/accounts"
 	"github.com/nuomiiiii/lite/database/metricstore"
+	"github.com/nuomiiiii/lite/pkg/config"
 	agent_runtime "github.com/nuomiiiii/lite/web/agent"
 	"github.com/nuomiiiii/lite/web/remotectl"
 )
@@ -25,15 +26,17 @@ const (
 )
 
 type remoteSession struct {
-	mu            sync.Mutex
-	forwardOnce   sync.Once
-	ID            string
+	mu                 sync.Mutex
+	agentWriteMu       sync.Mutex
+	forwardOnce        sync.Once
+	ID                 string
 	UUID          string
 	UserUUID      string
 	LoginSession  string
 	RequesterIP   string
 	BrowserTicket string
 	AgentTicket   string
+	StartDir      string
 	Browser       *websocket.Conn
 	Agent         *websocket.Conn
 	CreatedAt          time.Time
@@ -97,20 +100,33 @@ func (session *remoteSession) attachAgent(clientUUID, ticket string, connection 
 
 func (session *remoteSession) touch(now time.Time) {
 	session.recordHopTraffic(false, now)
+	session.recordUserActivity(now)
 }
 
+// recordHopTraffic tracks per-hop transport liveness (including WebSocket
+// ping/pong and heartbeat frames) without resetting interactive idle expiry.
 func (session *remoteSession) recordHopTraffic(browserHop bool, now time.Time) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	if session.closed {
 		return
 	}
-	session.LastActivity = now
 	if browserHop {
 		session.lastBrowserTraffic = now
 		return
 	}
 	session.lastAgentTraffic = now
+}
+
+// recordUserActivity records real non-heartbeat terminal/file traffic so
+// remote_idle_timeout_minutes accurately disconnects unattended sessions.
+func (session *remoteSession) recordUserActivity(now time.Time) {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.closed {
+		return
+	}
+	session.LastActivity = now
 }
 
 func (session *remoteSession) hopHasRecentTraffic(browserHop bool, now time.Time) bool {
@@ -143,7 +159,21 @@ func (session *remoteSession) isStaleLocked(now time.Time) bool {
 	if lastActivity.IsZero() {
 		lastActivity = session.StartedAt
 	}
-	return now.Sub(lastActivity) > remoteIdleTimeout || now.Sub(session.StartedAt) > remoteMaxDuration
+	return now.Sub(lastActivity) > currentRemoteIdleTimeout() || now.Sub(session.StartedAt) > remoteMaxDuration
+}
+
+func currentRemoteIdleTimeout() time.Duration {
+	minutes, err := config.GetAs[int](config.RemoteIdleTimeoutMinutesKey, config.DefaultRemoteIdleTimeoutMinutes)
+	if err != nil || minutes <= 0 {
+		return remoteIdleTimeout
+	}
+	if minutes < config.RemoteIdleTimeoutMinMinutes {
+		minutes = config.RemoteIdleTimeoutMinMinutes
+	}
+	if minutes > config.RemoteIdleTimeoutMaxMinutes {
+		minutes = config.RemoteIdleTimeoutMaxMinutes
+	}
+	return time.Duration(minutes) * time.Minute
 }
 
 func (session *remoteSession) mcpInactive(now time.Time) bool {

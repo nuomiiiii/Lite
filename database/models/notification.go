@@ -10,7 +10,7 @@ import (
 
 // Notification 定义了通知相关的数据库模型
 type OfflineNotification struct {
-	Client     string `json:"client" gorm:"type:varchar(36);not null;index;unique;constraint:OnDelete:CASCADE,OnUpdate:CASCADE;foreignKey:client;references:UUID"`
+	Client     string `json:"client" gorm:"type:varchar(36);not null;unique;constraint:OnDelete:CASCADE,OnUpdate:CASCADE;foreignKey:client;references:UUID"`
 	ClientInfo Client `json:"client_info,omitempty" gorm:"foreignKey:Client;references:UUID"`
 	Enable     bool   `json:"enable" gorm:"type:boolean;default:false"`
 	//Cooldown     int       `json:"cooldown" gorm:"type:int;not null;default:1800"`                // 冷却时间（秒），默认 30 分钟
@@ -46,7 +46,7 @@ func LoadNotificationRuleFingerprint(rule LoadNotification) string {
 // LoadNotificationState stores the latest evaluation and silence preference
 // for one load notification rule and one assigned client.
 type LoadNotificationState struct {
-	NotificationID  uint             `json:"notification_id" gorm:"primaryKey;not null;index"`
+	NotificationID  uint             `json:"notification_id" gorm:"primaryKey;not null"`
 	Notification    LoadNotification `json:"notification,omitempty" gorm:"foreignKey:NotificationID;references:Id;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
 	Client          string           `json:"client" gorm:"type:varchar(36);primaryKey;not null;index"`
 	ClientInfo      Client           `json:"client_info,omitempty" gorm:"foreignKey:Client;references:UUID;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
@@ -67,7 +67,7 @@ type LoadNotificationState struct {
 
 // TrafficReportNotification 定义了流量定时报告的数据库模型
 type TrafficReportNotification struct {
-	Client         string `json:"client" gorm:"type:varchar(36);not null;index;unique;constraint:OnDelete:CASCADE,OnUpdate:CASCADE;foreignKey:client;references:UUID"`
+	Client         string `json:"client" gorm:"type:varchar(36);not null;unique;constraint:OnDelete:CASCADE,OnUpdate:CASCADE;foreignKey:client;references:UUID"`
 	ClientInfo     Client `json:"client_info,omitempty" gorm:"foreignKey:Client;references:UUID"`
 	Enable         bool   `json:"enable" gorm:"type:boolean;default:false"`
 	Daily          bool   `json:"daily" gorm:"type:boolean;default:false"`           // 日报
@@ -75,6 +75,18 @@ type TrafficReportNotification struct {
 	Monthly        bool   `json:"monthly" gorm:"type:boolean;default:false"`         // 月报
 	IncludeTraffic bool   `json:"include_traffic" gorm:"type:boolean;default:true"`  // 上行/下行流量
 	IncludeBilling bool   `json:"include_billing" gorm:"type:boolean;default:false"` // 按服务器计费规则计算的流量
+}
+
+// TrafficReminderState persists the highest notified traffic threshold mark
+// per client and cycle so process restarts do not duplicate alerts.
+type TrafficReminderState struct {
+	Client     string    `json:"client" gorm:"type:varchar(36);primaryKey;not null"`
+	ClientInfo Client    `json:"-" gorm:"foreignKey:Client;references:UUID;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
+	Cycle      string    `json:"cycle" gorm:"type:varchar(64);not null;default:''"`
+	Step       int       `json:"step" gorm:"not null;default:0"`
+	Limit      int64     `json:"limit" gorm:"type:bigint;not null;default:0"`
+	Type       string    `json:"type" gorm:"type:varchar(16);not null;default:''"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // TrafficCycleFirstDay stores post-reset usage for the first Beijing day of a
@@ -110,11 +122,11 @@ type TrafficDailyLedger struct {
 // allocated to a Beijing calendar day. Raw Agent metrics remain unchanged.
 type TrafficCalibrationAdjustment struct {
 	ID            uint64    `json:"id" gorm:"primaryKey;autoIncrement"`
-	CalibrationID string    `json:"calibration_id" gorm:"type:varchar(32);not null;index;uniqueIndex:idx_traffic_calibration_day"`
-	Client        string    `json:"client" gorm:"type:varchar(36);not null;index;constraint:OnDelete:CASCADE,OnUpdate:CASCADE;foreignKey:Client;references:UUID"`
+	CalibrationID string    `json:"calibration_id" gorm:"type:varchar(32);not null;uniqueIndex:idx_traffic_calibration_day"`
+	Client        string    `json:"client" gorm:"type:varchar(36);not null;index:idx_tca_client_cycle_day,priority:1;index:idx_tca_day_client,priority:2;constraint:OnDelete:CASCADE,OnUpdate:CASCADE;foreignKey:Client;references:UUID"`
 	ClientInfo    Client    `json:"-" gorm:"foreignKey:Client;references:UUID;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
-	Cycle         string    `json:"cycle" gorm:"type:varchar(64);not null;index"`
-	Day           string    `json:"day" gorm:"type:varchar(10);not null;index;uniqueIndex:idx_traffic_calibration_day"`
+	Cycle         string    `json:"cycle" gorm:"type:varchar(64);not null;index:idx_tca_client_cycle_day,priority:2"`
+	Day           string    `json:"day" gorm:"type:varchar(10);not null;uniqueIndex:idx_traffic_calibration_day;index:idx_tca_client_cycle_day,priority:3;index:idx_tca_day_client,priority:1"`
 	UpDelta       int64     `json:"up_delta" gorm:"type:bigint;not null;default:0"`
 	DownDelta     int64     `json:"down_delta" gorm:"type:bigint;not null;default:0"`
 	TargetUp      int64     `json:"target_up" gorm:"type:bigint;not null;default:0"`
@@ -142,7 +154,7 @@ type PingLossNotification struct {
 	ClientInfo           Client     `json:"client_info,omitempty" gorm:"foreignKey:Client;references:UUID;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
 	TaskId               uint       `json:"task_id" gorm:"not null;uniqueIndex:idx_ping_loss_notification_target"`
 	Task                 PingTask   `json:"task,omitempty" gorm:"foreignKey:TaskId;references:Id;constraint:OnDelete:CASCADE,OnUpdate:CASCADE"`
-	Enable               bool       `json:"enable" gorm:"type:boolean;default:false"`
+	Enable               bool       `json:"enable" gorm:"type:boolean;default:false;index"`
 	LossEnabled          bool       `json:"loss_enabled" gorm:"type:boolean;not null;default:false"`
 	WindowSeconds        int        `json:"window_seconds" gorm:"type:int;not null;default:60"`
 	LossThreshold        float64    `json:"loss_threshold" gorm:"type:decimal(5,2);not null;default:5.00"`

@@ -65,6 +65,7 @@ func skipOfflineSend(clientID string) bool {
 }
 
 func ForgetClient(clientID string) {
+	trafficCache.Delete("traffic:" + clientID)
 	value, exists := clientStates.LoadAndDelete(clientID)
 	if !exists {
 		return
@@ -213,7 +214,7 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 		// Send notification
 		message := fmt.Sprintf("🔴%s is offline", client.Name)
 		go func(msg string) {
-			if alertsilence.IsSilencedWithDB(dbcore.GetDBInstance(), alertsilence.KindOffline, clientID, time.Now().UTC()) {
+			if alertsilence.IsSilencedWithDB(dbcore.GetReadDBInstance(), alertsilence.KindOffline, clientID, time.Now().UTC()) {
 				return
 			}
 			if err := messageSender.SendEvent(models.EventMessage{

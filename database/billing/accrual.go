@@ -32,6 +32,23 @@ func EnsureAccruedThrough(ctx context.Context, db *gorm.DB, through time.Time) e
 		Order("effective_from ASC, id ASC").Find(&versions).Error; err != nil {
 		return fmt.Errorf("list billing price versions: %w", err)
 	}
+	if len(versions) == 0 {
+		return nil
+	}
+
+	var existingKeys []string
+	if err := db.WithContext(ctx).Model(&models.BillingEntry{}).
+		Where("type = ?", EntryTypeBaseAccrual).
+		Pluck("entry_key", &existingKeys).Error; err != nil {
+		return fmt.Errorf("list existing billing accrual keys: %w", err)
+	}
+	existing := make(map[string]struct{}, len(existingKeys))
+	for _, key := range existingKeys {
+		existing[key] = struct{}{}
+	}
+
+	var fxCache fxSnapshotLookup
+	var pending []models.BillingEntry
 	for _, version := range versions {
 		firstDay := BeijingDay(version.EffectiveFrom)
 		lastDay := through
@@ -48,22 +65,33 @@ func EnsureAccruedThrough(ctx context.Context, db *gorm.DB, through time.Time) e
 			}
 		}
 		for day := firstDay; !day.After(lastDay); day = day.AddDate(0, 0, 1) {
-			entry, ok, err := accrualEntryForInterval(db, version, day, day.AddDate(0, 0, 1))
+			entryKey := fmt.Sprintf("base:%s:%s:%d", version.Client, day.Format(time.DateOnly), version.ID)
+			if _, ok := existing[entryKey]; ok {
+				continue
+			}
+			entry, ok, err := accrualEntryForIntervalWithFX(db.WithContext(ctx), &fxCache, version, day, day.AddDate(0, 0, 1))
 			if err != nil {
 				return err
 			}
 			if !ok {
 				continue
 			}
-			if err := db.WithContext(ctx).Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "entry_key"}},
-				DoNothing: true,
-			}).Create(&entry).Error; err != nil {
-				return fmt.Errorf("persist billing accrual %s: %w", entry.EntryKey, err)
-			}
+			existing[entry.EntryKey] = struct{}{}
+			pending = append(pending, entry)
 		}
 	}
-	return nil
+	if len(pending) == 0 {
+		return nil
+	}
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "entry_key"}},
+			DoNothing: true,
+		}).CreateInBatches(&pending, 200).Error; err != nil {
+			return fmt.Errorf("persist billing accruals: %w", err)
+		}
+		return nil
+	})
 }
 
 func CurrentDayAccruals(ctx context.Context, db *gorm.DB, now time.Time) ([]models.BillingEntry, error) {
@@ -77,9 +105,10 @@ func CurrentDayAccruals(ctx context.Context, db *gorm.DB, now time.Time) ([]mode
 		Order("effective_from ASC, id ASC").Find(&versions).Error; err != nil {
 		return nil, fmt.Errorf("list current billing versions: %w", err)
 	}
+	var fxCache fxSnapshotLookup
 	entries := make([]models.BillingEntry, 0, len(versions))
 	for _, version := range versions {
-		entry, ok, err := accrualEntryForInterval(db, version, dayStart, dayEnd)
+		entry, ok, err := accrualEntryForIntervalWithFX(db.WithContext(ctx), &fxCache, version, dayStart, dayEnd)
 		if err != nil {
 			return nil, err
 		}
@@ -90,7 +119,34 @@ func CurrentDayAccruals(ctx context.Context, db *gorm.DB, now time.Time) ([]mode
 	return entries, nil
 }
 
-func accrualEntryForInterval(db *gorm.DB, version models.BillingPriceVersion, intervalStart, intervalEnd time.Time) (models.BillingEntry, bool, error) {
+type fxSnapshotLookup struct {
+	loaded   bool
+	snapshot *models.BillingFXSnapshot
+	rates    map[string]string
+}
+
+func (l *fxSnapshotLookup) convert(db *gorm.DB, amountMicros int64, currency string) (*uint64, *int64, error) {
+	if !l.loaded {
+		snapshot, rates, err := LatestFXSnapshot(db)
+		if err != nil && err != gorm.ErrRecordNotFound {
+			return nil, nil, err
+		}
+		l.snapshot = snapshot
+		l.rates = rates
+		l.loaded = true
+	}
+	if l.snapshot == nil {
+		return nil, nil, nil
+	}
+	usd, err := ConvertMicros(amountMicros, currency, "USD", l.rates)
+	if err != nil {
+		return nil, nil, nil
+	}
+	id := l.snapshot.ID
+	return &id, &usd, nil
+}
+
+func accrualEntryForIntervalWithFX(db *gorm.DB, fx *fxSnapshotLookup, version models.BillingPriceVersion, intervalStart, intervalEnd time.Time) (models.BillingEntry, bool, error) {
 	start := intervalStart.UTC()
 	end := intervalEnd.UTC()
 	if version.EffectiveFrom.After(start) {
@@ -119,7 +175,7 @@ func accrualEntryForInterval(db *gorm.DB, version models.BillingPriceVersion, in
 		return models.BillingEntry{}, false, err
 	}
 	if snapshotID == nil {
-		snapshotID, usdAmount, err = SnapshotConversion(db, amount, version.Currency)
+		snapshotID, usdAmount, err = fx.convert(db, amount, version.Currency)
 		if err != nil {
 			return models.BillingEntry{}, false, err
 		}

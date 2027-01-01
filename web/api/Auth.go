@@ -160,7 +160,6 @@ var publicPaths = []string{
 	"/api/oauth",
 	"/api/oauth_callback",
 	"/api/version",
-	"/api/recent",
 	"/api/admin",    // 由 RequireRole 处理
 	"/api/clients/", // 由 RequireRole 处理
 }
@@ -204,7 +203,7 @@ func PrivateSiteMiddleware() gin.HandlerFunc {
 		}
 
 		// 临时访问许可
-		if hasTempAccess(c) {
+		if HasTempShareAccess(c) {
 			c.Next()
 			return
 		}
@@ -214,23 +213,32 @@ func PrivateSiteMiddleware() gin.HandlerFunc {
 	}
 }
 
-func hasTempAccess(c *gin.Context) bool {
+// HasTempShareAccess 校验请求中的 temp_key cookie 是否为有效的临时分享访问许可。
+func HasTempShareAccess(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
 	tempKey, err := c.Cookie("temp_key")
-	if err != nil || tempKey == "" {
+	if err != nil {
+		return false
+	}
+	return HasValidTempShareToken(tempKey)
+}
+
+// HasValidTempShareToken 以常量时间校验临时分享令牌及其过期时间。
+func HasValidTempShareToken(tempKey string) bool {
+	if tempKey == "" {
 		return false
 	}
 	expireAt, err := config.GetAs[int64]("tempory_share_token_expire_at", 0)
-	if err != nil {
+	if err != nil || expireAt < time.Now().Unix() {
 		return false
 	}
 	allowKey, err := config.GetAs[string]("tempory_share_token", "")
 	if err != nil || allowKey == "" {
 		return false
 	}
-	if subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowKey)) != 1 {
-		return false
-	}
-	return expireAt >= time.Now().Unix()
+	return subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowKey)) == 1
 }
 
 func extractClientToken(c *gin.Context) string {

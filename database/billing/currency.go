@@ -56,6 +56,7 @@ func ReconcileStoredCurrencies(db *gorm.DB) error {
 	if db == nil {
 		return nil
 	}
+	changed := false
 	var versions []models.BillingPriceVersion
 	if err := db.Find(&versions).Error; err != nil {
 		return fmt.Errorf("list billing versions for currency reconcile: %w", err)
@@ -73,6 +74,7 @@ func ReconcileStoredCurrencies(db *gorm.DB) error {
 			}).Error; err != nil {
 			return fmt.Errorf("reconcile billing version %d currency: %w", version.ID, err)
 		}
+		changed = true
 	}
 	var entries []models.BillingEntry
 	if err := db.Find(&entries).Error; err != nil {
@@ -87,6 +89,10 @@ func ReconcileStoredCurrencies(db *gorm.DB) error {
 			Update("original_currency", canonical).Error; err != nil {
 			return fmt.Errorf("reconcile billing entry %d currency: %w", entry.ID, err)
 		}
+		changed = true
+	}
+	if changed {
+		InvalidateCache()
 	}
 	return nil
 }

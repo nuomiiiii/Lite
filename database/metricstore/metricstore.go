@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -34,7 +35,7 @@ const (
 	DefaultRollupRawRetention   = 15 * time.Minute
 	DefaultRollupFinestTier     = time.Minute
 	externalStoreInitTimeout    = 30 * time.Second
-	checkpointRetryTimeout      = time.Second
+	checkpointRetryTimeout      = 2 * time.Second
 	backgroundCheckpointTimeout = 10 * time.Second
 	metricWALCheckpointLimit    = 64 * 1024 * 1024
 )
@@ -115,6 +116,8 @@ func buildMetricConfig(cfg *MetricStoreConfig, autoMigrate bool) (metric.Config,
 			metric.WithSQLiteMMapSize(resources.MMapBytes),
 			metric.WithSQLiteReadPool(resources.ReadPoolSize),
 			metric.WithSQLiteHeavyReadConcurrency(resources.HeavyReadConcurrent),
+			metric.WithSQLiteWALAutoCheckpoint(resources.WALAutoCheckpoint),
+			metric.WithSQLiteJournalSizeLimit(resources.JournalSizeLimitBytes),
 		)
 		return metric.SQLite(dsn, opts...), nil
 	case metric.DriverMySQL:
@@ -265,14 +268,10 @@ func stripSharedCache(dsn string) string {
 
 // openStore 按配置打开 metric store 并创建指标定义。
 func openStore(ctx context.Context, cfg *MetricStoreConfig) (*metric.Store, error) {
-	return openStoreWithDefaultRetention(ctx, cfg, defaultBuiltinMetricRetentionDays)
+	return openStoreWithProgress(ctx, cfg, nil)
 }
 
-func openStoreWithDefaultRetention(ctx context.Context, cfg *MetricStoreConfig, defaultRetentionDays int) (*metric.Store, error) {
-	return openStoreWithDefaultRetentionAndProgress(ctx, cfg, defaultRetentionDays, nil)
-}
-
-func openStoreWithDefaultRetentionAndProgress(ctx context.Context, cfg *MetricStoreConfig, defaultRetentionDays int, progress metric.MigrationProgressFunc) (*metric.Store, error) {
+func openStoreWithProgress(ctx context.Context, cfg *MetricStoreConfig, progress metric.MigrationProgressFunc) (*metric.Store, error) {
 	metricCfg, err := buildMetricConfig(cfg, true)
 	if err != nil {
 		return nil, err
@@ -284,29 +283,12 @@ func openStoreWithDefaultRetentionAndProgress(ctx context.Context, cfg *MetricSt
 		return nil, fmt.Errorf("failed to open metric store: %w", err)
 	}
 
-	if err := createMetricDefinitionsWithDefaultRetention(ctx, s, defaultRetentionDays); err != nil {
+	if err := createMetricDefinitions(ctx, s); err != nil {
 		s.Close()
 		return nil, fmt.Errorf("failed to create metric definitions: %w", err)
 	}
 
 	return s, nil
-}
-
-// OpenStore opens an isolated metric store using the supplied configuration.
-// It is used by the pre-start upgrade flow before the process-wide store is
-// initialized. The caller owns the returned store and must close it.
-
-// OpenStoreForMigration opens an isolated target and uses the legacy data span
-// as the initial retention for definitions that do not exist yet. Existing
-// definitions keep their configured retention, including an explicit zero.
-
-// OpenStoreForMigrationWithProgress is OpenStoreForMigration with observable
-// SQLite schema migration progress.
-func OpenStoreForMigrationWithProgress(ctx context.Context, cfg *MetricStoreConfig, legacyRetentionDays int, progress metric.MigrationProgressFunc) (*metric.Store, error) {
-	if legacyRetentionDays < defaultBuiltinMetricRetentionDays {
-		legacyRetentionDays = defaultBuiltinMetricRetentionDays
-	}
-	return openStoreWithDefaultRetentionAndProgress(ctx, cfg, legacyRetentionDays, progress)
 }
 
 // InspectSQLiteStorageMigration checks whether the configured metric store
@@ -330,7 +312,7 @@ func OpenConfiguredStoreForMigration(ctx context.Context, progress metric.Migrat
 	if err != nil {
 		return nil, fmt.Errorf("failed to load metric store config: %w", err)
 	}
-	return openStoreWithDefaultRetentionAndProgress(ctx, cfg, defaultBuiltinMetricRetentionDays, progress)
+	return openStoreWithProgress(ctx, cfg, progress)
 }
 
 // TestConnection 使用给定配置尝试连接 metrics 数据库（不影响当前运行的 store）。
@@ -694,16 +676,24 @@ func retryMetricWALCheckpoint(ctx context.Context, activeStore *metric.Store, at
 	return true
 }
 
-// CloseStoreContext stops the asynchronous store migration before taking the
-// store write lock, so shutdown cannot wait forever on the migration's lease.
+// CloseStoreContext stops any active migration, locks out new migrations,
+// flushes and stops the report/ping batcher, and closes the active store.
 func CloseStoreContext(ctx context.Context) error {
 	if err := stopStoreMigrationForClose(ctx); err != nil {
 		clearStoreClosing()
 		return err
 	}
+	batchErr := StopReportBatcher(ctx)
+	if err := ctx.Err(); err != nil {
+		clearStoreClosing()
+		if batchErr != nil {
+			return batchErr
+		}
+		return err
+	}
 	if err := storeOperations.Acquire(ctx); err != nil {
 		clearStoreClosing()
-		return fmt.Errorf("wait for metric store operations before close: %w", err)
+		return errors.Join(batchErr, fmt.Errorf("wait for metric store operations before close: %w", err))
 	}
 	defer storeOperations.Release()
 
@@ -715,30 +705,18 @@ func CloseStoreContext(ctx context.Context) error {
 		store = nil
 		storeFingerprint = ""
 		resetRuntimeStatus("")
-		return err
+		return errors.Join(batchErr, err)
 	}
 	storeFingerprint = ""
 	resetRuntimeStatus("")
-	return nil
+	return batchErr
 }
 
 const defaultBuiltinMetricRetentionDays = 1
 
 // createMetricDefinitions creates built-in definitions with explicit policies.
 func createMetricDefinitions(ctx context.Context, s *metric.Store) error {
-	return createMetricDefinitionsWithDefaultRetention(ctx, s, defaultBuiltinMetricRetentionDays)
-}
-
-// EnsureBuiltinMetricDefinitions registers definitions for the server's
-// built-in report and ping writers before a standalone Store receives points.
-func EnsureBuiltinMetricDefinitions(ctx context.Context, s *metric.Store) error {
-	return createMetricDefinitions(ctx, s)
-}
-
-func createMetricDefinitionsWithDefaultRetention(ctx context.Context, s *metric.Store, defaultRetentionDays int) error {
-	if defaultRetentionDays < defaultBuiltinMetricRetentionDays {
-		defaultRetentionDays = defaultBuiltinMetricRetentionDays
-	}
+	defaultRetentionDays := defaultBuiltinMetricRetentionDays
 	definitions := []metric.Definition{
 		{Name: MetricCPU, Type: metric.TypeGauge, Unit: "%", Description: "CPU usage percentage", RetentionDays: defaultRetentionDays},
 		{Name: MetricGPU, Type: metric.TypeGauge, Unit: "%", Description: "GPU usage percentage", RetentionDays: defaultRetentionDays},
@@ -784,33 +762,88 @@ func createMetricDefinitionsWithDefaultRetention(ctx context.Context, s *metric.
 	return nil
 }
 
-// WritePingRecord 将 ping 记录写入 metric store。返回成功时记录已经落盘。
+const maxPingLatencyMS = 3_600_000.0
+
+func validatePingRecord(rec models.PingRecord) error {
+	if strings.TrimSpace(rec.Client) == "" {
+		return fmt.Errorf("%w: ping record client is required", metric.ErrInvalidArgument)
+	}
+	if rec.Time.IsZero() {
+		return fmt.Errorf("%w: ping record timestamp is required", metric.ErrInvalidArgument)
+	}
+	if math.IsNaN(rec.Value) || math.IsInf(rec.Value, 0) {
+		return fmt.Errorf("%w: ping record value must be finite", metric.ErrInvalidArgument)
+	}
+	if rec.Value > maxPingLatencyMS {
+		return fmt.Errorf("%w: ping latency %g exceeds maximum %.0f ms", metric.ErrInvalidArgument, rec.Value, maxPingLatencyMS)
+	}
+	return nil
+}
+
+func normalizePingRecord(rec models.PingRecord) models.PingRecord {
+	rec.Time = rec.Time.UTC()
+	if rec.Value < 0 {
+		rec.Value = -1
+	}
+	return rec
+}
+
+type pingDedupKey struct {
+	client string
+	taskID uint
+	tsNano int64
+}
+
+func dedupPingRecords(records []models.PingRecord) []models.PingRecord {
+	if len(records) <= 1 {
+		return records
+	}
+	lastIndex := make(map[pingDedupKey]int, len(records))
+	for i, rec := range records {
+		lastIndex[pingDedupKey{client: rec.Client, taskID: rec.TaskId, tsNano: rec.Time.UTC().UnixNano()}] = i
+	}
+	if len(lastIndex) == len(records) {
+		return records
+	}
+	out := make([]models.PingRecord, 0, len(lastIndex))
+	for i, rec := range records {
+		key := pingDedupKey{client: rec.Client, taskID: rec.TaskId, tsNano: rec.Time.UTC().UnixNano()}
+		if lastIndex[key] == i {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// WritePingRecord 将 ping 记录写入 metric store。启用批处理器时异步按秒级批量合并落盘，
+// 调用 FlushReportBatch / StopReportBatcher 会同步刷盘；未启用批处理器时同步直写。
 func WritePingRecord(ctx context.Context, rec models.PingRecord) error {
-	assignment := PingAssignment{Client: rec.Client, TaskID: rec.TaskId}
-	if EntityWritesBlocked(rec.Client) || PingTaskWritesBlocked(rec.TaskId) || PingAssignmentWritesBlocked(assignment) {
+	if err := validatePingRecord(rec); err != nil {
+		return err
+	}
+	rec = normalizePingRecord(rec)
+	epoch, allowed := capturePingWriteEpoch(rec)
+	if !allowed {
 		return ErrMetricWriteBlocked
 	}
+	if GetStore() == nil {
+		return fmt.Errorf("metric store not enabled")
+	}
+	item := queuedPingRecord{record: rec, epoch: epoch}
 	reportBatcherMu.Lock()
 	worker := reportBatcher
 	reportBatcherMu.Unlock()
 	if worker != nil {
-		return worker.enqueuePing(ctx, rec)
+		return worker.enqueuePing(ctx, item)
 	}
-	return writePingRecords(ctx, []models.PingRecord{rec})
+	return writePingRecords(ctx, []queuedPingRecord{item})
 }
 
-func writePingRecords(ctx context.Context, records []models.PingRecord) error {
-	if len(records) == 0 {
+func writePingRecords(ctx context.Context, items []queuedPingRecord) error {
+	if len(items) == 0 {
 		return nil
 	}
-	filtered := records[:0]
-	for _, rec := range records {
-		assignment := PingAssignment{Client: rec.Client, TaskID: rec.TaskId}
-		if EntityWritesBlocked(rec.Client) || PingTaskWritesBlocked(rec.TaskId) || PingAssignmentWritesBlocked(assignment) {
-			continue
-		}
-		filtered = append(filtered, rec)
-	}
+	filtered := filterAllowedPingRecords(items)
 	if len(filtered) == 0 {
 		return ErrMetricWriteBlocked
 	}
@@ -818,32 +851,50 @@ func writePingRecords(ctx context.Context, records []models.PingRecord) error {
 		return fmt.Errorf("wait for metric store operation before writing ping record: %w", err)
 	}
 	defer storeOperations.ReleaseShared()
-	records = filtered[:0]
-	for _, rec := range filtered {
-		assignment := PingAssignment{Client: rec.Client, TaskID: rec.TaskId}
-		if EntityWritesBlocked(rec.Client) || PingTaskWritesBlocked(rec.TaskId) || PingAssignmentWritesBlocked(assignment) {
-			continue
-		}
-		records = append(records, rec)
-	}
-	if len(records) == 0 {
+	allowed := filterAllowedPingRecords(filtered)
+	if len(allowed) == 0 {
 		return ErrMetricWriteBlocked
 	}
+	active := make([]models.PingRecord, 0, len(allowed))
+	for _, item := range allowed {
+		active = append(active, item.record)
+	}
+	active = dedupPingRecords(active)
 	s := GetStore()
 	if s == nil {
 		return fmt.Errorf("metric store not enabled")
 	}
-	points := make([]metric.Point, 0, len(records)*2)
+	points := make([]metric.Point, 0, len(active)*2)
 	includeLoss := s.Driver() != metric.DriverSQLite
-	for _, rec := range records {
-		points = append(points, pingMetricPoints(rec, includeLoss)...)
+	for _, rec := range active {
+		if err := validatePingRecord(rec); err != nil {
+			logger.Errorf("metricstore", "skipping invalid ping record in batch (client=%s task=%d): %v", rec.Client, rec.TaskId, err)
+			continue
+		}
+		recPoints := pingMetricPoints(normalizePingRecord(rec), includeLoss)
+		valid := true
+		for _, p := range recPoints {
+			if err := p.Validate(); err != nil {
+				logger.Errorf("metricstore", "skipping invalid ping point in batch (client=%s task=%d): %v", rec.Client, rec.TaskId, err)
+				valid = false
+				break
+			}
+		}
+		if valid {
+			points = append(points, recPoints...)
+		}
+	}
+	if len(points) == 0 {
+		return nil
 	}
 	return s.WriteBatch(ctx, points)
 }
 
 func pingMetricPoints(rec models.PingRecord, includeLoss bool) []metric.Point {
 	value := rec.Value
-	if value >= 0 {
+	if value < 0 {
+		value = -1
+	} else {
 		value = RoundLatencyMS(value)
 	}
 	tags := map[string]string{"task_id": fmt.Sprintf("%d", rec.TaskId)}
@@ -1339,8 +1390,9 @@ func GetGPURecordsByClientAndTime(ctx context.Context, clientUUID string, start,
 	interval := pingQueryInterval(end.Sub(start), 4000)
 	interval = s.CompatibleSeriesIntervalForMetric(ctx, gpuMetrics[0], start, now, interval)
 
+	queries := make([]metric.AggregateQuery, 0, len(gpuMetrics))
 	for _, metricName := range gpuMetrics {
-		points, err := s.Series(ctx, metric.AggregateQuery{
+		queries = append(queries, metric.AggregateQuery{
 			Query: metric.Query{
 				MetricName: metricName,
 				EntityID:   clientUUID,
@@ -1351,12 +1403,20 @@ func GetGPURecordsByClientAndTime(ctx context.Context, clientUUID string, start,
 			Aggregation:    metric.AggAvg,
 			Interval:       interval,
 			PreserveSeries: true,
-		}, now)
-		if err != nil {
-			continue // GPU 数据可能不存在
+		})
+	}
+	batched, err := s.SeriesBatch(ctx, queries, now)
+	if err != nil {
+		// Fall back per-metric if any GPU metric definition is absent.
+		batched = make([][]metric.AggregatePoint, len(queries))
+		for i, q := range queries {
+			if pts, qErr := s.Series(ctx, q, now); qErr == nil {
+				batched[i] = pts
+			}
 		}
-
-		for _, p := range points {
+	}
+	for metricIdx, metricName := range gpuMetrics {
+		for _, p := range batched[metricIdx] {
 			entityID := p.EntityID
 			if entityID == "" {
 				entityID = clientUUID
@@ -1514,10 +1574,17 @@ func DeleteAllRecords(ctx context.Context) error {
 
 // DeleteAllPingRecords 删除全部 ping 记录（保留指标定义）。
 func DeleteAllPingRecords(ctx context.Context) error {
-	s := GetStore()
+	if err := storeOperations.Acquire(ctx); err != nil {
+		return fmt.Errorf("wait for metric store operations before clearing ping records: %w", err)
+	}
+	defer storeOperations.Release()
+	storeMu.RLock()
+	defer storeMu.RUnlock()
+	s := store
 	if s == nil {
 		return fmt.Errorf("metric store not enabled")
 	}
+	bumpPingClearEpoch()
 	for _, metricName := range pingMetricNames {
 		if _, err := s.DeleteBefore(ctx, metricName, farFuture()); err != nil {
 			return fmt.Errorf("failed to delete ping records: %w", err)
@@ -1554,6 +1621,7 @@ func DeletePingRecordsByAssignments(ctx context.Context, assignments []PingAssig
 	if s == nil {
 		return fmt.Errorf("metric store not enabled")
 	}
+	bumpPingAssignmentEpochs(unique)
 	for assignment := range unique {
 		if err := deletePingAssignmentRecords(ctx, s, assignment.Client, fmt.Sprintf("%d", assignment.TaskID)); err != nil {
 			return fmt.Errorf("failed to delete ping records for client %s task %d: %w", assignment.Client, assignment.TaskID, err)
@@ -1577,6 +1645,9 @@ func deletePingAssignmentRecords(ctx context.Context, s *metric.Store, client, t
 
 // DeletePingRecordsByTask 删除指定任务（task_id）的全部 ping 记录。
 func DeletePingRecordsByTask(ctx context.Context, taskIDs []uint) error {
+	if len(taskIDs) == 0 {
+		return nil
+	}
 	if err := storeOperations.Acquire(ctx); err != nil {
 		return fmt.Errorf("wait for metric store operations before deleting ping tasks: %w", err)
 	}
@@ -1587,6 +1658,7 @@ func DeletePingRecordsByTask(ctx context.Context, taskIDs []uint) error {
 	if s == nil {
 		return fmt.Errorf("metric store not enabled")
 	}
+	bumpPingTaskEpochs(taskIDs)
 	for _, id := range taskIDs {
 		for _, metricName := range pingMetricNames {
 			if _, err := s.DeleteSeries(ctx, metric.Query{

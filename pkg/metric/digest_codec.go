@@ -34,7 +34,12 @@ var (
 
 func getDigestDecoder() (*zstd.Decoder, error) {
 	digestDecoderOnce.Do(func() {
-		digestDecoder, digestDecoderErr = zstd.NewReader(nil)
+		digestDecoder, digestDecoderErr = zstd.NewReader(
+			nil,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderLowmem(true),
+			zstd.WithDecoderMaxMemory(64<<20),
+		)
 	})
 	return digestDecoder, digestDecoderErr
 }

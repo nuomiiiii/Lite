@@ -2,6 +2,7 @@ package jsonrpc
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,10 +12,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nuomiiiii/lite/database/clients"
+	"github.com/nuomiiiii/lite/database/dbcore"
+	"github.com/nuomiiiii/lite/database/metricstore"
 	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/database/trafficledger"
 	"github.com/nuomiiiii/lite/pkg/config"
 	"github.com/nuomiiiii/lite/pkg/metric"
+	"github.com/nuomiiiii/lite/pkg/rpc"
+	agent_runtime "github.com/nuomiiiii/lite/web/agent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
@@ -587,4 +593,197 @@ func TestSameDashboardDayUsesConfiguredTimezone(t *testing.T) {
 	right := time.Date(2026, 8, 1, 1, 0, 0, 0, time.UTC)
 	assert.False(t, sameDashboardDay(left, right, time.UTC))
 	assert.True(t, sameDashboardDay(left, right, trafficledger.BeijingLocation))
+}
+
+func TestDashboardCachesInvalidateOnCalibrationChange(t *testing.T) {
+	var calls atomic.Int32
+	now := time.Now().UTC()
+
+	// Seed traffic module cache, alerts module cache, and today-traffic cache.
+	firstTraffic, err := dashboardTrafficModuleCache.get(context.Background(), now, "test-cal-key", 5*time.Minute, func() (dashboardTrafficSummary, error) {
+		return dashboardTrafficSummary{TodayUp: int64(calls.Add(1))}, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), firstTraffic.TodayUp)
+
+	storeDashboardTodayTraffic("2026-12-31", trafficledger.BeijingLocation, 0, []dashboardTrafficRankItem{{UUID: "node-a", Up: 0}})
+	_, ok := loadCachedDashboardTodayTraffic("2026-12-31", trafficledger.BeijingLocation, 0, now)
+	require.True(t, ok)
+
+	// Invalidating calibration must clear dashboard module & today-traffic caches immediately.
+	trafficledger.InvalidateCalibratedCycleCache()
+
+	_, ok = loadCachedDashboardTodayTraffic("2026-12-31", trafficledger.BeijingLocation, 0, now)
+	assert.False(t, ok, "today traffic cache must clear when calibration invalidates")
+
+	secondTraffic, err := dashboardTrafficModuleCache.get(context.Background(), now.Add(time.Second), "test-cal-key", 5*time.Minute, func() (dashboardTrafficSummary, error) {
+		return dashboardTrafficSummary{TodayUp: int64(calls.Add(1))}, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), secondTraffic.TodayUp, "dashboard traffic cache must reload after calibration invalidation")
+}
+
+func TestLoadDashboardDailyAdjustmentsHandlesNonBeijingTimezones(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:"+t.Name()+"?mode=memory&cache=shared"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&models.Client{}, &models.TrafficCalibrationAdjustment{}))
+
+	// now = 2026-07-31 20:00 UTC = 2026-08-01 04:00 CST.
+	// Calibration saved at now writes Day = "2026-08-01" (Beijing day).
+	now := time.Date(2026, 7, 31, 20, 0, 0, 0, time.UTC)
+	require.NoError(t, db.Create(&models.TrafficCalibrationAdjustment{
+		CalibrationID: "tz-utc-1",
+		Client:        "node-a",
+		Cycle:         "2026-07-01",
+		Day:           "2026-08-01",
+		UpDelta:       500,
+		DownDelta:     700,
+		TargetUp:      500,
+		TargetDown:    700,
+		CreatedAt:     now,
+	}).Error)
+
+	// West-of-Beijing dashboard timezone (UTC): today is 2026-07-31, so Beijing
+	// today ("2026-08-01") must fold into "2026-07-31" instead of showing 0.
+	utcToday := dashboardDay(now, time.UTC)
+	utcStart := utcToday.AddDate(0, 0, -29)
+	utcAdjustments, err := loadDashboardDailyAdjustments(
+		context.Background(), db, utcStart, utcToday.AddDate(0, 0, 1), utcToday, now, true,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, trafficledger.SignedUsage{Up: 500, Down: 700}, utcAdjustments["node-a\x002026-07-31"])
+
+	// East-of-Beijing dashboard timezone (UTC+9): civil date 2026-08-01 00:00 JST
+	// is 2026-07-31 23:00 CST; civil-date lookup must still find "2026-08-01".
+	jst := time.FixedZone("Asia/Tokyo", 9*60*60)
+	jstDay := time.Date(2026, 8, 1, 0, 0, 0, 0, jst)
+	jstAdjustments, err := loadDashboardDailyAdjustments(
+		context.Background(), db, jstDay, jstDay.AddDate(0, 0, 1), jstDay, now, true,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, trafficledger.SignedUsage{Up: 500, Down: 700}, jstAdjustments["node-a\x002026-08-01"])
+}
+
+func TestGetNodesLatestStatusAndTrafficAlertsIncludeOfflineCalibratedNodes(t *testing.T) {
+	ctx := context.Background()
+	store, err := metric.Open(ctx, metric.SQLite(
+		fmt.Sprintf("file:rpc-cal-metrics-%d?mode=memory&cache=shared", time.Now().UnixNano()),
+		metric.WithMaxOpenConns(1),
+	))
+	require.NoError(t, err)
+	for _, name := range []string{
+		metricstore.MetricNetTotalUp,
+		metricstore.MetricNetTotalDown,
+		metricstore.MetricTrafficUp,
+		metricstore.MetricTrafficDown,
+	} {
+		require.NoError(t, store.CreateMetric(ctx, metric.Definition{Name: name, Type: metric.TypeGauge, Unit: "bytes", RetentionDays: 2}))
+	}
+	restoreStore := metricstore.SwapStoreForTest(store)
+	t.Cleanup(func() {
+		restoreStore()
+		_ = store.Close()
+	})
+
+	db := dbcore.GetDBInstance()
+	resetDay := time.Now().In(trafficledger.BeijingLocation).Day()
+	visibleUUID, _, err := clients.CreateClientWithName("offline-visible")
+	require.NoError(t, err)
+	hiddenUUID, _, err := clients.CreateClientWithName("offline-hidden")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = clients.DeleteClient(visibleUUID)
+		_ = clients.DeleteClient(hiddenUUID)
+		trafficledger.InvalidateCalibratedCycleCache()
+	})
+	_, err = clients.SaveClientForDispatch(map[string]any{
+		"uuid":               visibleUUID,
+		"traffic_limit":      int64(1000),
+		"traffic_limit_type": "sum",
+		"traffic_reset_day":  resetDay,
+	})
+	require.NoError(t, err)
+	_, err = clients.SaveClientForDispatch(map[string]any{
+		"uuid":               hiddenUUID,
+		"hidden":             true,
+		"traffic_limit":      int64(1000),
+		"traffic_limit_type": "sum",
+		"traffic_reset_day":  resetDay,
+	})
+	require.NoError(t, err)
+	visible, err := clients.GetClientByUUID(visibleUUID)
+	require.NoError(t, err)
+	agent_runtime.DeleteLatestReport(visibleUUID)
+	agent_runtime.DeleteLatestReport(hiddenUUID)
+
+	now := time.Now().UTC()
+	_, cycle, err := trafficledger.CurrentTrafficCycleFor(visible, now)
+	require.NoError(t, err)
+	today := trafficledger.BeijingDay(now).Format(time.DateOnly)
+	require.NoError(t, db.Create(&models.TrafficCalibrationAdjustment{
+		CalibrationID: "rpc-cal-vis-" + fmt.Sprint(time.Now().UnixNano()),
+		Client:        visibleUUID,
+		Cycle:         cycle,
+		Day:           today,
+		UpDelta:       600,
+		DownDelta:     400,
+		TargetUp:      600,
+		TargetDown:    400,
+		CreatedAt:     now,
+	}).Error)
+	require.NoError(t, db.Create(&models.TrafficCalibrationAdjustment{
+		CalibrationID: "rpc-cal-hid-" + fmt.Sprint(time.Now().UnixNano()),
+		Client:        hiddenUUID,
+		Cycle:         cycle,
+		Day:           today,
+		UpDelta:       900,
+		DownDelta:     100,
+		TargetUp:      900,
+		TargetDown:    100,
+		CreatedAt:     now,
+	}).Error)
+	trafficledger.InvalidateCalibratedCycleCache()
+
+	// Guest getNodesLatestStatus includes visible offline calibrated node and hides secret one.
+	guestCtx := rpc.NewContextWithMeta(context.Background(), nil)
+	res, rpcErr := getNodesLatestStatus(guestCtx, &rpc.JsonRpcRequest{
+		Params: map[string]any{"compact": true},
+	})
+	require.Nil(t, rpcErr)
+	raw, err := json.Marshal(res)
+	require.NoError(t, err)
+	var statusMap map[string]struct {
+		Online       bool  `json:"online"`
+		NetTotalUp   int64 `json:"net_total_up"`
+		NetTotalDown int64 `json:"net_total_down"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &statusMap))
+	visStatus, ok := statusMap[visibleUUID]
+	require.True(t, ok, "offline calibrated visible node must be returned")
+	assert.False(t, visStatus.Online)
+	assert.Equal(t, int64(600), visStatus.NetTotalUp)
+	assert.Equal(t, int64(400), visStatus.NetTotalDown)
+	_, leaked := statusMap[hiddenUUID]
+	assert.False(t, leaked, "hidden offline calibrated node must not leak to guest")
+
+	// Single-UUID lookup also works for an offline calibrated node.
+	singleRes, rpcErr := getNodesLatestStatus(guestCtx, &rpc.JsonRpcRequest{
+		Params: map[string]any{"uuid": visibleUUID, "compact": true},
+	})
+	require.Nil(t, rpcErr)
+	singleRaw, err := json.Marshal(singleRes)
+	require.NoError(t, err)
+	var singleStatus struct {
+		NetTotalUp   int64 `json:"net_total_up"`
+		NetTotalDown int64 `json:"net_total_down"`
+	}
+	require.NoError(t, json.Unmarshal(singleRaw, &singleStatus))
+	assert.Equal(t, int64(600), singleStatus.NetTotalUp)
+	assert.Equal(t, int64(400), singleStatus.NetTotalDown)
+
+	// Dashboard traffic alerts include offline calibrated nodes over threshold.
+	alertSummary := buildDashboardTrafficAlerts([]models.Client{visible}, nil, now)
+	assert.Empty(t, alertSummary.Error)
+	assert.Equal(t, 1, alertSummary.Current)
+	assert.Equal(t, 1, alertSummary.AffectedNodes)
 }

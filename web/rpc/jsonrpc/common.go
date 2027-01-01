@@ -3,8 +3,6 @@ package jsonrpc
 import (
 	"context"
 	"fmt"
-	"math"
-	"sort"
 	"strings"
 	"time"
 
@@ -12,7 +10,6 @@ import (
 	"github.com/nuomiiiii/lite/database/billing"
 	"github.com/nuomiiiii/lite/database/clients"
 	"github.com/nuomiiiii/lite/database/dbcore"
-	"github.com/nuomiiiii/lite/database/metricstore"
 	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/database/tasks"
 	"github.com/nuomiiiii/lite/database/trafficledger"
@@ -108,81 +105,15 @@ func loadLatestPingStats(uuid string, assigned []models.PingTask, key string) ma
 		if len(records) == 0 {
 			continue
 		}
-		latest := -1.0
-		var latestTs time.Time
-		values := make([]float64, 0, len(records))
-		sum := 0.0
-		valid := 0
-		total := 0
-		lossCount := 0
-		minLat := 0.0
-		maxLat := 0.0
-		for _, r := range records {
-			total++
-			if r.Value < 0 { // 丢包
-				lossCount++
-				continue
-			}
-			values = append(values, r.Value)
-			sum += r.Value
-			valid++
-			if minLat == 0 || r.Value < minLat {
-				minLat = r.Value
-			}
-			if r.Value > maxLat {
-				maxLat = r.Value
-			}
-			ts := r.Time
-			if latestTs.IsZero() || ts.After(latestTs) {
-				latestTs = ts
-				latest = r.Value
-			}
-		}
-		avg := 0.0
-		if valid > 0 {
-			avg = metricstore.RoundLatencyMS(sum / float64(valid))
-		}
-		p50, p99 := 0.0, 0.0
-		if len(values) > 0 {
-			sort.Float64s(values)
-			percentile := func(vals []float64, pct float64) float64 {
-				if len(vals) == 0 {
-					return 0
-				}
-				if pct <= 0 {
-					return vals[0]
-				}
-				if pct >= 1 {
-					return vals[len(vals)-1]
-				}
-				pos := (float64(len(vals) - 1)) * pct
-				lo := int(math.Floor(pos))
-				hi := int(math.Ceil(pos))
-				if lo == hi {
-					return vals[lo]
-				}
-				frac := pos - float64(lo)
-				return metricstore.RoundLatencyMS(vals[lo] + (vals[hi]-vals[lo])*frac)
-			}
-			p50 = metricstore.RoundLatencyMS(percentile(values, 0.50))
-			p99 = metricstore.RoundLatencyMS(percentile(values, 0.99))
-		}
-		tail := 0.0
-		if p50 > 0 && p99 >= p50 {
-			tail = (p99 - p50) / p50
-		}
-		lossRate := 0.0
-		if total > 0 {
-			lossRate = float64(lossCount) / float64(total) * 100
-		}
+		summary := summarizePingRecords(records, t.Id, "", true)
 		result[fmt.Sprintf("%d", t.Id)] = pingStat{
 			Name:   t.Name,
-			Latest: metricstore.RoundLatencyMS(latest),
-			Avg:    avg,
-			Tail:   tail,
-			Loss:   lossRate,
-			Min:    metricstore.RoundLatencyMS(minLat),
-			Max:    metricstore.RoundLatencyMS(maxLat),
+			Latest: summary.Latest,
+			Avg:    summary.Avg,
+			Tail:   summary.Tail,
+			Loss:   summary.Loss,
+			Min:    summary.Min,
+			Max:    summary.Max,
 		}
 	}
 	pingStatsCache.Set(key, result, cache.DefaultExpiration)
@@ -252,7 +183,7 @@ func getNodes(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcEr
 	isAdmin := isLoginFromCtx(ctx)
 	sendIPAddrToGuest, _ := config.GetAs[bool](config.SendIpAddrToGuestKey)
 	nodes := presentThemeNodes(cinfo, isAdmin, sendIPAddrToGuest)
-	if remaining, err := billing.RemainingByClient(ctx, dbcore.GetDBInstance(), time.Now().UTC()); err == nil {
+	if remaining, err := billing.RemainingByClient(ctx, dbcore.GetReadDBInstance(), time.Now().UTC()); err == nil {
 		applyThemeRemainingValues(nodes, remaining)
 	}
 	if params.UUID != "" {
@@ -280,6 +211,37 @@ func gpuUsageFromReport(rep *v2.Report) float32 {
 	return float32(rep.GPU.AverageUsage)
 }
 
+// NodeLatestStatus is the typed status payload returned by common:getNodesLatestStatus.
+type NodeLatestStatus struct {
+	Client          string              `json:"client"`
+	Time            time.Time           `json:"time"`
+	Cpu             float32             `json:"cpu"`
+	Gpu             float32             `json:"gpu"`
+	GpuCount        int                 `json:"gpu_count,omitempty"`
+	GpuAverageUsage float64             `json:"gpu_average_usage,omitempty"`
+	GpuDetailedInfo []v2.GPUDeviceInfo  `json:"gpu_detailed_info,omitempty"`
+	Ram             int64               `json:"ram"`
+	RamTotal        int64               `json:"ram_total"`
+	Swap            int64               `json:"swap"`
+	SwapTotal       int64               `json:"swap_total"`
+	Load            float32             `json:"load"`
+	Load5           float32             `json:"load5"`
+	Load15          float32             `json:"load15"`
+	Temp            float32             `json:"temp"`
+	Disk            int64               `json:"disk"`
+	DiskTotal       int64               `json:"disk_total"`
+	NetIn           int64               `json:"net_in"`
+	NetOut          int64               `json:"net_out"`
+	NetTotalUp      int64               `json:"net_total_up"`
+	NetTotalDown    int64               `json:"net_total_down"`
+	Process         int                 `json:"process"`
+	Connections     int                 `json:"connections"`
+	ConnectionsUdp  int                 `json:"connections_udp"`
+	Online          bool                `json:"online"`
+	Uptime          int64               `json:"uptime"`
+	Ping            map[string]pingStat `json:"ping"`
+}
+
 func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var params struct {
 		UUID       string   `json:"uuid"`
@@ -292,15 +254,9 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 	onlineUUIDs := agent_runtime.GetAllOnlineUUIDs()
 	if params.OnlineOnly {
 		if !isLoginFromCtx(ctx) {
-			cinfo, err := clients.GetAllClientBasicInfo()
+			hidden, err := loadHiddenClientSet()
 			if err != nil {
 				return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", err.Error())
-			}
-			hidden := make(map[string]bool, len(cinfo))
-			for _, c := range cinfo {
-				if c.Hidden {
-					hidden[c.UUID] = true
-				}
 			}
 			filtered := make([]string, 0, len(onlineUUIDs))
 			for _, id := range onlineUUIDs {
@@ -327,20 +283,34 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 
 	// Hidden 过滤
 	if !isLoginFromCtx(ctx) {
-		cinfo, err := clients.GetAllClientBasicInfo()
+		hidden, err := loadHiddenClientSet()
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", err.Error())
-		}
-		hidden := make(map[string]bool, len(cinfo))
-		for _, c := range cinfo {
-			if c.Hidden {
-				hidden[c.UUID] = true
-			}
 		}
 		for uuid := range latest {
 			if hidden[uuid] {
 				delete(latest, uuid)
 			}
+		}
+		for uuid := range calibrated {
+			if hidden[uuid] {
+				delete(calibrated, uuid)
+			}
+		}
+	}
+
+	// Ensure offline or not-yet-reported calibrated nodes still expose their
+	// calibrated cycle traffic instead of dropping to 0 on themes and detail pages.
+	for uuid, usage := range calibrated {
+		if _, exists := latest[uuid]; exists {
+			continue
+		}
+		latest[uuid] = &v2.Report{
+			UUID: uuid,
+			Network: v2.NetworkReport{
+				TotalUp:   usage.Up,
+				TotalDown: usage.Down,
+			},
 		}
 	}
 
@@ -351,37 +321,7 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		}
 	}
 
-	type recordLike struct {
-		Client          string              `json:"client"`
-		Time            time.Time           `json:"time"`
-		Cpu             float32             `json:"cpu"`
-		Gpu             float32             `json:"gpu"`
-		GpuCount        int                 `json:"gpu_count,omitempty"`
-		GpuAverageUsage float64             `json:"gpu_average_usage,omitempty"`
-		GpuDetailedInfo []v2.GPUDeviceInfo  `json:"gpu_detailed_info,omitempty"`
-		Ram             int64               `json:"ram"`
-		RamTotal        int64               `json:"ram_total"`
-		Swap            int64               `json:"swap"`
-		SwapTotal       int64               `json:"swap_total"`
-		Load            float32             `json:"load"`
-		Load5           float32             `json:"load5"`
-		Load15          float32             `json:"load15"`
-		Temp            float32             `json:"temp"`
-		Disk            int64               `json:"disk"`
-		DiskTotal       int64               `json:"disk_total"`
-		NetIn           int64               `json:"net_in"`
-		NetOut          int64               `json:"net_out"`
-		NetTotalUp      int64               `json:"net_total_up"`
-		NetTotalDown    int64               `json:"net_total_down"`
-		Process         int                 `json:"process"`
-		Connections     int                 `json:"connections"`
-		ConnectionsUdp  int                 `json:"connections_udp"`
-		Online          bool                `json:"online"`
-		Uptime          int64               `json:"uptime"`
-		Ping            map[string]pingStat `json:"ping"`
-	}
-
-	respMap := make(map[string]recordLike, len(latest))
+	respMap := make(map[string]NodeLatestStatus, len(latest))
 
 	// 精简模式跳过 Ping 汇总；本周期流量使用已有的 15 秒校准缓存。
 	var pingTasks []models.PingTask
@@ -401,7 +341,7 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		if usage, ok := calibrated[uuid]; ok {
 			totalUp, totalDown = usage.Up, usage.Down
 		}
-		rl := recordLike{
+		rl := NodeLatestStatus{
 			Client:         uuid,
 			Time:           rep.UpdatedAt,
 			Cpu:            float32(rep.CPU.Usage),
@@ -504,10 +444,11 @@ func getMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) 
 		resp.SSOId = "client"
 		resp.SSOType = "client"
 		resp.Username = "client"
-		resp.UUID = meta.ClientToken
-		client, err := clients.GetClientUUIDByToken(meta.ClientToken)
-		if err != nil {
-			resp.UUID = client
+		resp.UUID = meta.ClientUUID
+		if resp.UUID == "" && meta.ClientToken != "" {
+			if client, err := clients.GetClientUUIDByToken(meta.ClientToken); err == nil && client != "" {
+				resp.UUID = client
+			}
 		}
 		return resp, nil
 	default:
@@ -539,15 +480,11 @@ func getNodeRecentStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rp
 	isLogin := isLoginFromCtx(ctx)
 
 	// 仅在未登录时需要 Hidden 信息做过滤
-	hiddenMap := map[string]bool{}
 	if !isLogin {
-		var hiddenClients []models.Client
-		db := dbcore.GetDBInstance()
-		_ = db.Select("uuid").Where("hidden = ?", true).Find(&hiddenClients).Error
-		for _, cli := range hiddenClients {
-			hiddenMap[cli.UUID] = true
+		hiddenMap, err := loadHiddenClientSet()
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to verify client visibility", nil)
 		}
-
 		if hiddenMap[params.UUID] {
 			return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", params) //防止未登录用户获取隐藏客户端数据
 		}

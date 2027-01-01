@@ -16,13 +16,18 @@ import (
 	"github.com/nuomiiiii/lite/database/dbcore"
 	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/database/trafficledger"
+	"github.com/nuomiiiii/lite/pkg/config"
 	v2 "github.com/nuomiiiii/lite/protocol/v2"
 	agent_runtime "github.com/nuomiiiii/lite/web/agent"
 	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 )
 
-const wsClientsSnapshotTTL = 500 * time.Millisecond
+const (
+	wsClientsSnapshotTTL = 500 * time.Millisecond
+	wsClientsReadLimit   = 4096
+	wsClientsReadTimeout = 60 * time.Second
+)
 
 type wsClientsSnapshotKey struct {
 	db       *gorm.DB
@@ -38,80 +43,114 @@ type wsClientsSnapshotEntry struct {
 
 var (
 	wsSnapshotMu     sync.RWMutex
+	wsSnapshotGen    uint64
 	wsSnapshotCache  = make(map[wsClientsSnapshotKey]wsClientsSnapshotEntry)
 	wsSnapshotFlight singleflight.Group
 )
+
+func init() {
+	trafficledger.OnCalibrationInvalidated(invalidateWSSnapshotCache)
+}
+
+func invalidateWSSnapshotCache() {
+	wsSnapshotMu.Lock()
+	wsSnapshotGen++
+	wsSnapshotCache = make(map[wsClientsSnapshotKey]wsClientsSnapshotEntry)
+	wsSnapshotMu.Unlock()
+}
 
 type wsClientsPayload struct {
 	Online []string             `json:"online"`
 	Data   map[string]v2.Report `json:"data"`
 }
 
-func loadWSHiddenAndGroupMaps(db *gorm.DB, needHidden, needGroup bool, group, targetUUID string) (map[string]bool, map[string]bool) {
-	if (!needHidden && !needGroup) || db == nil {
-		return nil, nil
-	}
-	var hiddenMap map[string]bool
-	if needHidden {
-		hiddenMap = make(map[string]bool)
-	}
-	var groupMap map[string]bool
-	if needGroup {
-		groupMap = make(map[string]bool)
-	}
-	q := db.Model(&models.Client{})
-	if targetUUID != "" {
-		q = q.Where("uuid = ?", targetUUID)
-	}
-	switch {
-	case needHidden && !needGroup:
-		var uuids []string
-		_ = q.Where("hidden = ?", true).Pluck("uuid", &uuids).Error
-		for _, id := range uuids {
-			hiddenMap[id] = true
-		}
-	case !needHidden && needGroup:
-		var uuids []string
-		_ = q.Where("\"group\" = ?", group).Pluck("uuid", &uuids).Error
-		for _, id := range uuids {
-			groupMap[id] = true
-		}
-	default:
-		var rows []struct {
-			UUID   string
-			Hidden bool
-			Group  string
-		}
-		_ = q.Select("uuid", "hidden", "group").Where("hidden = ? OR \"group\" = ?", true, group).Scan(&rows).Error
-		for _, cli := range rows {
-			if cli.Hidden {
-				hiddenMap[cli.UUID] = true
-			}
-			if cli.Group == group {
-				groupMap[cli.UUID] = true
-			}
-		}
-	}
-	return hiddenMap, groupMap
+type wsClientMetaCacheEntry struct {
+	db       *gorm.DB
+	cacheGen uint64
+	hidden   map[string]bool
+	groups   map[string]string
 }
 
-func buildWSClientsPayload(ctx context.Context, db *gorm.DB, isLogin bool, group, targetUUID string) wsClientsPayload {
+var (
+	wsClientMetaMu    sync.RWMutex
+	wsClientMetaCache wsClientMetaCacheEntry
+)
+
+func loadWSClientMetadata(db *gorm.DB) (map[string]bool, map[string]string, error) {
+	if db == nil {
+		return nil, nil, fmt.Errorf("database unavailable")
+	}
+	gen := clients.CacheGeneration()
+	wsClientMetaMu.RLock()
+	if wsClientMetaCache.db == db && wsClientMetaCache.cacheGen == gen && wsClientMetaCache.hidden != nil {
+		hidden, groups := wsClientMetaCache.hidden, wsClientMetaCache.groups
+		wsClientMetaMu.RUnlock()
+		return hidden, groups, nil
+	}
+	wsClientMetaMu.RUnlock()
+
+	var rows []struct {
+		UUID   string
+		Hidden bool
+		Group  string
+	}
+	if err := db.Model(&models.Client{}).Select("uuid", "hidden", "group").Scan(&rows).Error; err != nil {
+		// Fail closed: never cache an empty hidden map on transient DB errors.
+		return nil, nil, err
+	}
+	hidden := make(map[string]bool, len(rows))
+	groups := make(map[string]string, len(rows))
+	for _, cli := range rows {
+		if cli.Hidden {
+			hidden[cli.UUID] = true
+		}
+		if cli.Group != "" {
+			groups[cli.UUID] = cli.Group
+		}
+	}
+
+	wsClientMetaMu.Lock()
+	if clients.CacheGeneration() == gen {
+		wsClientMetaCache = wsClientMetaCacheEntry{
+			db:       db,
+			cacheGen: gen,
+			hidden:   hidden,
+			groups:   groups,
+		}
+	}
+	wsClientMetaMu.Unlock()
+	return hidden, groups, nil
+}
+
+func buildWSClientsPayload(ctx context.Context, db *gorm.DB, isLogin bool, group, targetUUID string) (wsClientsPayload, error) {
 	resp := wsClientsPayload{
 		Online: []string{},
 		Data:   map[string]v2.Report{},
 	}
-	needHidden := !isLogin
-	needGroup := group != ""
-	hiddenMap, groupMap := loadWSHiddenAndGroupMaps(db, needHidden, needGroup, group, targetUUID)
+	var allHidden map[string]bool
+	var allGroups map[string]string
+	if !isLogin || group != "" {
+		var err error
+		allHidden, allGroups, err = loadWSClientMetadata(db)
+		if err != nil {
+			return resp, err
+		}
+	}
+	visible := func(key string) bool {
+		if targetUUID != "" && key != targetUUID {
+			return false
+		}
+		if !isLogin && allHidden[key] {
+			return false
+		}
+		if group != "" && allGroups[key] != group {
+			return false
+		}
+		return true
+	}
 
 	for _, key := range agent_runtime.GetAllOnlineUUIDs() {
-		if needHidden && hiddenMap[key] {
-			continue
-		}
-		if needGroup && !groupMap[key] {
-			continue
-		}
-		if targetUUID != "" && key != targetUUID {
+		if !visible(key) {
 			continue
 		}
 		resp.Online = append(resp.Online, key)
@@ -119,13 +158,7 @@ func buildWSClientsPayload(ctx context.Context, db *gorm.DB, isLogin bool, group
 
 	calibrated, _ := trafficledger.CurrentCalibratedCycleUsages(ctx, db, time.Now().UTC())
 	for key, report := range agent_runtime.GetLatestReport() {
-		if needHidden && hiddenMap[key] {
-			continue
-		}
-		if needGroup && !groupMap[key] {
-			continue
-		}
-		if targetUUID != "" && key != targetUUID {
+		if !visible(key) {
 			continue
 		}
 
@@ -139,7 +172,18 @@ func buildWSClientsPayload(ctx context.Context, db *gorm.DB, isLogin bool, group
 		}
 		resp.Data[key] = *report
 	}
-	return resp
+	for key, usage := range calibrated {
+		if _, exists := resp.Data[key]; exists || !visible(key) {
+			continue
+		}
+		resp.Data[key] = v2.Report{
+			Network: v2.NetworkReport{
+				TotalUp:   usage.Up,
+				TotalDown: usage.Down,
+			},
+		}
+	}
+	return resp, nil
 }
 
 func getCachedWSClientsSnapshot(ctx context.Context, db *gorm.DB, isLogin bool, group string) ([]byte, error) {
@@ -153,29 +197,41 @@ func getCachedWSClientsSnapshot(ctx context.Context, db *gorm.DB, isLogin bool, 
 	now := time.Now()
 
 	wsSnapshotMu.RLock()
+	snapGen := wsSnapshotGen
 	if entry, ok := wsSnapshotCache[key]; ok && now.Before(entry.expires) {
 		wsSnapshotMu.RUnlock()
 		return entry.payload, nil
 	}
 	wsSnapshotMu.RUnlock()
 
-	sfKey := fmt.Sprintf("%p|%d|%t|%s", db, cacheGen, isLogin, group)
+	sfKey := fmt.Sprintf("%p|%d|%d|%t|%s", db, cacheGen, snapGen, isLogin, group)
 	val, err, _ := wsSnapshotFlight.Do(sfKey, func() (any, error) {
 		checkNow := time.Now()
 		wsSnapshotMu.RLock()
-		if entry, ok := wsSnapshotCache[key]; ok && checkNow.Before(entry.expires) {
-			wsSnapshotMu.RUnlock()
-			return entry.payload, nil
+		if wsSnapshotGen == snapGen {
+			if entry, ok := wsSnapshotCache[key]; ok && checkNow.Before(entry.expires) {
+				wsSnapshotMu.RUnlock()
+				return entry.payload, nil
+			}
 		}
 		wsSnapshotMu.RUnlock()
 
-		resp := buildWSClientsPayload(ctx, db, isLogin, group, "")
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		resp, buildErr := buildWSClientsPayload(loadCtx, db, isLogin, group, "")
+		if buildErr != nil {
+			return nil, buildErr
+		}
 		encoded, marshalErr := json.Marshal(gin.H{"status": "success", "data": resp})
 		if marshalErr != nil {
 			return nil, marshalErr
 		}
 
 		wsSnapshotMu.Lock()
+		if wsSnapshotGen != snapGen {
+			wsSnapshotMu.Unlock()
+			return encoded, nil
+		}
 		if len(wsSnapshotCache) >= 32 {
 			for k, v := range wsSnapshotCache {
 				if !checkNow.Before(v.expires) {
@@ -212,12 +268,24 @@ func GetClients(c *gin.Context) {
 		return
 	}
 	defer conn.Close()
+	conn.SetReadLimit(wsClientsReadLimit)
+	_ = conn.SetReadDeadline(time.Now().Add(wsClientsReadTimeout))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(wsClientsReadTimeout))
+	})
 
 	// 初始化用户信息
 	session, _ := c.Cookie("session_token")
+	authHeader := c.GetHeader("Authorization")
 	isLogin := false
-	if _, err = accounts.GetUserBySession(session); err == nil {
+	isAPIKey := false
+	sessionUserUUID := ""
+	if user, err := accounts.GetUserBySession(session); err == nil && user.UUID != "" {
 		isLogin = true
+		sessionUserUUID = user.UUID
+	} else if IsSiteAPIKey(authHeader) {
+		isLogin = true
+		isAPIKey = true
 	}
 	group := strings.TrimSpace(c.Query("group"))
 
@@ -227,12 +295,32 @@ func GetClients(c *gin.Context) {
 		if err != nil {
 			return
 		}
+		_ = conn.SetReadDeadline(time.Now().Add(wsClientsReadTimeout))
+
+		if isLogin {
+			if isAPIKey {
+				if !IsSiteAPIKey(authHeader) {
+					_ = conn.WriteJSON(gin.H{"status": "error", "error": "API key revoked"})
+					return
+				}
+			} else if !accounts.SessionStillValid(sessionUserUUID, session) {
+				_ = conn.WriteJSON(gin.H{"status": "error", "error": "Session expired"})
+				return
+			}
+		} else {
+			privateSite, cfgErr := config.GetAs[bool](config.PrivateSiteKey, false)
+			if cfgErr != nil || (privateSite && !HasTempShareAccess(c)) {
+				_ = conn.WriteJSON(gin.H{"status": "error", "error": "Private site is enabled, please login first."})
+				return
+			}
+		}
+
 		message := string(data)
 
 		if message == "get" {
 			payload, snapErr := getCachedWSClientsSnapshot(c.Request.Context(), dbcore.GetDBInstance(), isLogin, group)
 			if snapErr != nil {
-				if conn.WriteJSON(gin.H{"status": "error", "error": snapErr.Error()}) != nil {
+				if conn.WriteJSON(gin.H{"status": "error", "error": "Failed to load client status"}) != nil {
 					return
 				}
 				continue
@@ -250,7 +338,13 @@ func GetClients(c *gin.Context) {
 			continue
 		}
 		uuID := strings.TrimSpace(strings.TrimPrefix(message, "get "))
-		resp := buildWSClientsPayload(c.Request.Context(), dbcore.GetDBInstance(), isLogin, group, uuID)
+		resp, payloadErr := buildWSClientsPayload(c.Request.Context(), dbcore.GetDBInstance(), isLogin, group, uuID)
+		if payloadErr != nil {
+			if conn.WriteJSON(gin.H{"status": "error", "error": "Failed to load client status"}) != nil {
+				return
+			}
+			continue
+		}
 		if err := conn.WriteJSON(gin.H{"status": "success", "data": resp}); err != nil {
 			return
 		}

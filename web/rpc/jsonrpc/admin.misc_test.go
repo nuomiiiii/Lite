@@ -6,8 +6,11 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/nuomiiiii/lite/cmd/flags"
+	"github.com/nuomiiiii/lite/database/dbcore"
 	"github.com/nuomiiiii/lite/database/metricstore"
+	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/pkg/config"
 	"github.com/nuomiiiii/lite/pkg/rpc"
 	"github.com/nuomiiiii/lite/utils/instancekey"
@@ -202,13 +205,13 @@ func TestSettingsRequireHumanSessionIncludesLoginKeys(t *testing.T) {
 
 func TestValidateMetricDBDSN(t *testing.T) {
 	t.Chdir(t.TempDir())
-	if err := validateMetricDBDSN("", ""); err != nil {
+	if err := metricstore.ValidateMetricDBDSN("", ""); err != nil {
 		t.Fatalf("empty default DSN should pass: %v", err)
 	}
-	if err := validateMetricDBDSN("sqlite", "./data/metrics.db"); err != nil {
+	if err := metricstore.ValidateMetricDBDSN("sqlite", "./data/metrics.db"); err != nil {
 		t.Fatalf("default SQLite DSN should pass: %v", err)
 	}
-	if err := validateMetricDBDSN("sqlite", "file:./data/sub/metrics.db?cache=shared"); err != nil {
+	if err := metricstore.ValidateMetricDBDSN("sqlite", "file:./data/sub/metrics.db?cache=shared"); err != nil {
 		t.Fatalf("nested ./data/ SQLite DSN should pass: %v", err)
 	}
 	for _, bad := range []struct {
@@ -218,6 +221,11 @@ func TestValidateMetricDBDSN(t *testing.T) {
 		{"mysql", "user:pass@tcp(127.0.0.1:3306)/db?allowAllFiles=true"},
 		{"mysql", "user:pass@tcp(127.0.0.1:3306)/db?ALLOWALLFILES=1"},
 		{"mysql", "user:pass@tcp(127.0.0.1:3306)/db?allow%2541llFiles=true"},
+		{"mysql", "user:pass@unix(/var/run/mysqld/mysqld.sock)/db"},
+		{"mysql", "user:pass@tcp(169.254.169.254:3306)/db"},
+		{"postgresql", "postgres://user:pass@127.0.0.1:5432/db?passfile=/etc/passwd"},
+		{"postgresql", "host=/var/run/postgresql dbname=lite"},
+		{"postgresql", "postgres://user:pass@169.254.169.254:5432/db"},
 		{"sqlite", "./data/../outside.db"},
 		{"sqlite", "../../etc/passwd"},
 		{"sqlite", "./outside.db"},
@@ -225,6 +233,9 @@ func TestValidateMetricDBDSN(t *testing.T) {
 		{"sqlite", "file:../outside.db?mode=rwc"},
 		{"sqlite", "file:./data/%2e%2e/evil.db"},
 		{"sqlite", "file:./data/%2e%2e/%2e%2e/outside.db"},
+		{"sqlite", "file:./data/x.db#/../../../outside_dir/leaf"},
+		{"sqlite", "FILE:./data/x.db"},
+		{"sqlite", "File:./data/x.db"},
 		{"sqlite", "file://localhost/etc/passwd"},
 		{"sqlite", "./data/lite.db"},
 		{"sqlite", "file:./data/lite.db?cache=shared"},
@@ -233,7 +244,7 @@ func TestValidateMetricDBDSN(t *testing.T) {
 		{"sqlite", "./data/lite.db.restore"},
 		{"sqlite", "./data/lite-instance.key"},
 	} {
-		if err := validateMetricDBDSN(bad.driver, bad.dsn); err == nil {
+		if err := metricstore.ValidateMetricDBDSN(bad.driver, bad.dsn); err == nil {
 			t.Fatalf("expected (%q, %q) to be rejected", bad.driver, bad.dsn)
 		}
 	}
@@ -241,10 +252,10 @@ func TestValidateMetricDBDSN(t *testing.T) {
 	prevDBFile := flags.DatabaseFile
 	flags.DatabaseFile = "./data/custom-main.db"
 	t.Cleanup(func() { flags.DatabaseFile = prevDBFile })
-	if err := validateMetricDBDSN("sqlite", "./data/custom-main.db"); err == nil {
+	if err := metricstore.ValidateMetricDBDSN("sqlite", "./data/custom-main.db"); err == nil {
 		t.Fatal("expected active flags.DatabaseFile target to be rejected")
 	}
-	if err := validateMetricDBDSN("sqlite", "./data/custom-main.db-wal"); err == nil {
+	if err := metricstore.ValidateMetricDBDSN("sqlite", "./data/custom-main.db-wal"); err == nil {
 		t.Fatal("expected active flags.DatabaseFile -wal sidecar to be rejected")
 	}
 
@@ -252,7 +263,7 @@ func TestValidateMetricDBDSN(t *testing.T) {
 	if err := os.MkdirAll("data", 0o755); err == nil {
 		linkPath := filepath.Join("data", "sym-escape")
 		if err := os.Symlink(outsideDir, linkPath); err == nil {
-			if err := validateMetricDBDSN("sqlite", "./data/sym-escape/metrics.db"); err == nil {
+			if err := metricstore.ValidateMetricDBDSN("sqlite", "./data/sym-escape/metrics.db"); err == nil {
 				t.Fatal("expected symlink escape out of ./data/ to be rejected")
 			}
 		}
@@ -308,5 +319,114 @@ func TestAdminSetOidcRejectsAPIKey(t *testing.T) {
 	}})
 	if rpcErr == nil || rpcErr.Code != rpc.PermissionDenied {
 		t.Fatalf("API key OIDC change error = %#v", rpcErr)
+	}
+}
+
+func TestNormalizeMetricSettingsInput(t *testing.T) {
+	// Non-string values for string metric keys must be rejected.
+	for _, key := range []string{
+		"metric_db_type",
+		metricstore.MetricDBDriverKey,
+		metricstore.MetricDBDSNKey,
+		metricstore.MetricTablePrefixKey,
+	} {
+		cfg := map[string]any{key: 123}
+		if err := normalizeMetricSettingsInput(cfg); err == nil {
+			t.Fatalf("expected non-string %s to fail validation", key)
+		}
+	}
+	for _, key := range []string{
+		metricstore.MetricMaxOpenConnsKey,
+		metricstore.MetricMaxIdleConnsKey,
+	} {
+		cfg := map[string]any{key: true}
+		if err := normalizeMetricSettingsInput(cfg); err == nil {
+			t.Fatalf("expected bool %s to fail validation", key)
+		}
+		neg := map[string]any{key: float64(-1)}
+		if err := normalizeMetricSettingsInput(neg); err == nil {
+			t.Fatalf("expected negative %s to fail validation", key)
+		}
+	}
+
+	// Translates metric_db_type -> metric_db_driver when driver is not explicitly set, and deletes metric_db_type.
+	cfgTranslate := map[string]any{
+		"metric_db_type":             "  postgresql  ",
+		metricstore.MetricDBDSNKey:   "  postgres://u:p@127.0.0.1:5432/db  ",
+		metricstore.MetricMaxOpenConnsKey: float64(20),
+	}
+	if err := normalizeMetricSettingsInput(cfgTranslate); err != nil {
+		t.Fatalf("normalizeMetricSettingsInput failed: %v", err)
+	}
+	if _, exists := cfgTranslate["metric_db_type"]; exists {
+		t.Fatal("metric_db_type must be deleted before persistence")
+	}
+	if cfgTranslate[metricstore.MetricDBDriverKey] != "postgresql" {
+		t.Fatalf("metric_db_driver = %#v, want postgresql", cfgTranslate[metricstore.MetricDBDriverKey])
+	}
+	if cfgTranslate[metricstore.MetricDBDSNKey] != "postgres://u:p@127.0.0.1:5432/db" {
+		t.Fatalf("metric_db_dsn was not trimmed: %#v", cfgTranslate[metricstore.MetricDBDSNKey])
+	}
+	if cfgTranslate[metricstore.MetricMaxOpenConnsKey] != 20 {
+		t.Fatalf("metric_max_open_conns = %#v, want 20", cfgTranslate[metricstore.MetricMaxOpenConnsKey])
+	}
+
+	// Explicit metric_db_driver takes precedence over metric_db_type.
+	cfgExplicit := map[string]any{
+		"metric_db_type":              "mysql",
+		metricstore.MetricDBDriverKey: "postgresql",
+	}
+	if err := normalizeMetricSettingsInput(cfgExplicit); err != nil {
+		t.Fatalf("normalizeMetricSettingsInput explicit driver failed: %v", err)
+	}
+	if _, exists := cfgExplicit["metric_db_type"]; exists {
+		t.Fatal("metric_db_type must be deleted even when metric_db_driver is explicit")
+	}
+	if cfgExplicit[metricstore.MetricDBDriverKey] != "postgresql" {
+		t.Fatalf("explicit metric_db_driver overwritten: %#v", cfgExplicit[metricstore.MetricDBDriverKey])
+	}
+}
+
+func TestAdminEditSettingsClosingLastSignInRunsBeforeTestConnection(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("data", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db := dbcore.GetDBInstance()
+	config.SetDb(db)
+	user := models.User{
+		UUID:     uuid.NewString(),
+		Username: "last-signin-" + uuid.NewString()[:8],
+		Passwd:   "hashed-password",
+	}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = db.Where("uuid = ?", user.UUID).Delete(&models.User{}).Error
+	})
+
+	ctx := rpc.NewContextWithMeta(context.Background(), &rpc.ContextMeta{
+		Principal:    rpc.NewUserPrincipal(user.UUID),
+		Permission:   rpc.RoleAdmin,
+		User:         &user,
+		UserUUID:     user.UUID,
+		SessionToken: "test-session-token",
+	})
+	probePath := "./data/should-not-be-created.db"
+	_, rpcErr := adminEditSettings(ctx, &rpc.JsonRpcRequest{
+		Version: rpc.RPC_VERSION,
+		ID:      1,
+		Method:  "admin:editSettings",
+		Params: map[string]any{
+			config.DisablePasswordLoginKey: true,
+			metricstore.MetricDBDSNKey:     probePath,
+		},
+	})
+	if rpcErr == nil || rpcErr.Code != rpc.InvalidParams {
+		t.Fatalf("expected InvalidParams for closing last sign-in method, got %#v", rpcErr)
+	}
+	if _, err := os.Stat(probePath); !os.IsNotExist(err) {
+		t.Fatalf("TestConnection ran before closingLastSignInMethod check and created %s (err=%v)", probePath, err)
 	}
 }

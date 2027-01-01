@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"time"
 
 	"github.com/nuomiiiii/lite/database/clients"
@@ -16,16 +18,76 @@ import (
 // ingest.go
 // agent 上报数据的传输无关处理逻辑。JSON-RPC 入口解析后统一调用这里落库并更新运行时状态。
 
+const (
+	reportWriteTimeout        = 5 * time.Second
+	reportIngestBurst         = 10.0
+	reportIngestRatePerSec    = 2.0
+	reportIngestStaleAge      = 10 * time.Minute
+	reportIngestPruneMinSize  = 256
+)
+
+type reportIngestBucket struct {
+	tokens   float64
+	lastSeen time.Time
+}
+
+type reportIngestRateLimiter struct {
+	mu      sync.Mutex
+	buckets map[string]*reportIngestBucket
+}
+
+var reportIngestLimiter = &reportIngestRateLimiter{
+	buckets: make(map[string]*reportIngestBucket),
+}
+
+func (l *reportIngestRateLimiter) allow(uuid string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	bucket, ok := l.buckets[uuid]
+	if !ok {
+		if len(l.buckets) >= reportIngestPruneMinSize {
+			for k, b := range l.buckets {
+				if now.Sub(b.lastSeen) > reportIngestStaleAge {
+					delete(l.buckets, k)
+				}
+			}
+		}
+		l.buckets[uuid] = &reportIngestBucket{
+			tokens:   reportIngestBurst - 1,
+			lastSeen: now,
+		}
+		return true
+	}
+	if elapsed := now.Sub(bucket.lastSeen).Seconds(); elapsed > 0 {
+		bucket.tokens += elapsed * reportIngestRatePerSec
+		if bucket.tokens > reportIngestBurst {
+			bucket.tokens = reportIngestBurst
+		}
+	}
+	bucket.lastSeen = now
+	if bucket.tokens < 1 {
+		return false
+	}
+	bucket.tokens--
+	return true
+}
+
 // ingestReport 保存一次负载上报并刷新运行时状态。
 // 节点身份只能来自已认证的 Token（调用方传入的 uuid），不能信任上报正文中的 UUID。
 // markPresence 为 true 时按 POST 上报会话刷新在线状态（WS 连接自行管理在线状态，应传 false）。
 func ingestReport(uuid string, report v2.Report, markPresence bool) error {
+	now := time.Now().UTC()
 	report.UUID = uuid
-	report.UpdatedAt = time.Now().UTC()
+	report.UpdatedAt = now
 	if err := clients.ReportVerify(report); err != nil {
 		return err
 	}
-	savedReport, err := metricstore.WriteReport(context.Background(), report)
+	if !reportIngestLimiter.allow(uuid, now) {
+		return fmt.Errorf("report rate limit exceeded for client %s", uuid)
+	}
+	writeCtx, cancel := context.WithTimeout(context.Background(), reportWriteTimeout)
+	defer cancel()
+	savedReport, err := metricstore.WriteReport(writeCtx, report)
 	if err != nil {
 		return err
 	}

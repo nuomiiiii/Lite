@@ -293,13 +293,14 @@ func (s *Store) createSQLiteV4PointBlocks(ctx context.Context, tx *sql.Tx) error
 			point_count INTEGER NOT NULL,
 			codec INTEGER NOT NULL,
 			checksum INTEGER NOT NULL,
-			payload BLOB NOT NULL,
 			axis_id INTEGER REFERENCES %s(id),
+			payload BLOB NOT NULL,
 			PRIMARY KEY(series_id, start_nano),
 			CHECK(end_nano >= start_nano),
 			CHECK(point_count > 0)
 		) WITHOUT ROWID`, s.tables.pointBlocks, s.tables.series, s.tables.pointAxes),
 		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_point_blocks_time_idx ON %s (start_nano, end_nano)`, s.cfg.TablePrefix, s.tables.pointBlocks),
+		fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_point_blocks_series_end_idx ON %s (series_id, end_nano)`, s.cfg.TablePrefix, s.tables.pointBlocks),
 	}
 	for _, statement := range statements {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
@@ -933,19 +934,8 @@ func (s *Store) deleteSQLiteV4PointsTx(ctx context.Context, tx *sql.Tx, filter Q
 		if !hasPoints {
 			continue
 		}
-		blocks, err := s.loadAllSQLiteV4BlockPoints(ctx, tx, item.id)
-		if err != nil {
-			return total, err
-		}
-		kept := make([]sqliteV4BlockPoint, 0, len(blocks))
-		deletedTimestamps := make(map[int64]struct{})
-		for _, point := range blocks {
-			if beforeNano == nil || point.timestamp < *beforeNano {
-				deletedTimestamps[point.timestamp] = struct{}{}
-			} else {
-				kept = append(kept, point)
-			}
-		}
+
+		// Load hot timestamps to be deleted (bounded to hot window).
 		hotSQL := fmt.Sprintf(`SELECT ts_nano FROM %s WHERE series_id = ?`, s.tables.pointValues)
 		hotArgs := []any{item.id}
 		if beforeNano != nil {
@@ -956,13 +946,21 @@ func (s *Store) deleteSQLiteV4PointsTx(ctx context.Context, tx *sql.Tx, filter Q
 		if err != nil {
 			return total, err
 		}
+		hotTimestamps := make(map[int64]struct{})
+		var minHot, maxHot int64
 		for hotRows.Next() {
 			var timestamp int64
 			if err := hotRows.Scan(&timestamp); err != nil {
 				_ = hotRows.Close()
 				return total, err
 			}
-			deletedTimestamps[timestamp] = struct{}{}
+			if len(hotTimestamps) == 0 || timestamp < minHot {
+				minHot = timestamp
+			}
+			if len(hotTimestamps) == 0 || timestamp > maxHot {
+				maxHot = timestamp
+			}
+			hotTimestamps[timestamp] = struct{}{}
 		}
 		if err := hotRows.Err(); err != nil {
 			_ = hotRows.Close()
@@ -971,9 +969,145 @@ func (s *Store) deleteSQLiteV4PointsTx(ctx context.Context, tx *sql.Tx, filter Q
 		if err := hotRows.Close(); err != nil {
 			return total, err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+s.tables.pointBlocks+` WHERE series_id = ?`, item.id); err != nil {
-			return total, err
+
+		var seriesDeleted int64
+		seriesDeleted += int64(len(hotTimestamps))
+
+		if beforeNano == nil {
+			// Full series delete: sum non-overlapping blocks directly and only
+			// decode blocks whose [start_nano, end_nano] overlaps hot points.
+			if len(hotTimestamps) == 0 {
+				var blockPoints int64
+				if err := tx.QueryRowContext(ctx,
+					`SELECT COALESCE(SUM(point_count), 0) FROM `+s.tables.pointBlocks+` WHERE series_id = ?`,
+					item.id,
+				).Scan(&blockPoints); err != nil {
+					return total, err
+				}
+				seriesDeleted += blockPoints
+			} else {
+				var nonOverlapPoints int64
+				if err := tx.QueryRowContext(ctx,
+					`SELECT COALESCE(SUM(point_count), 0) FROM `+s.tables.pointBlocks+`
+					 WHERE series_id = ? AND (end_nano < ? OR start_nano > ?)`,
+					item.id, minHot, maxHot,
+				).Scan(&nonOverlapPoints); err != nil {
+					return total, err
+				}
+				seriesDeleted += nonOverlapPoints
+				overlapPoints, err := s.loadSQLiteV4BlockPointsWhere(ctx, tx, item.id, "AND b.end_nano >= ? AND b.start_nano <= ?", minHot, maxHot)
+				if err != nil {
+					return total, err
+				}
+				for _, pt := range overlapPoints {
+					if _, dup := hotTimestamps[pt.timestamp]; !dup {
+						seriesDeleted++
+					}
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+s.tables.pointBlocks+` WHERE series_id = ?`, item.id); err != nil {
+				return total, err
+			}
+		} else {
+			cutoff := *beforeNano
+			// 1. Whole expired blocks (end_nano < cutoff): bulk delete without decoding
+			// except any block overlapping hot timestamps for exact deduped count.
+			if len(hotTimestamps) == 0 {
+				var wholePoints int64
+				if err := tx.QueryRowContext(ctx,
+					`SELECT COALESCE(SUM(point_count), 0) FROM `+s.tables.pointBlocks+` WHERE series_id = ? AND end_nano < ?`,
+					item.id, cutoff,
+				).Scan(&wholePoints); err != nil {
+					return total, err
+				}
+				seriesDeleted += wholePoints
+			} else {
+				var nonOverlapPoints int64
+				if err := tx.QueryRowContext(ctx,
+					`SELECT COALESCE(SUM(point_count), 0) FROM `+s.tables.pointBlocks+`
+					 WHERE series_id = ? AND end_nano < ? AND (end_nano < ? OR start_nano > ?)`,
+					item.id, cutoff, minHot, maxHot,
+				).Scan(&nonOverlapPoints); err != nil {
+					return total, err
+				}
+				seriesDeleted += nonOverlapPoints
+				overlapPoints, err := s.loadSQLiteV4BlockPointsWhere(ctx, tx, item.id, "AND b.end_nano < ? AND b.end_nano >= ? AND b.start_nano <= ?", cutoff, minHot, maxHot)
+				if err != nil {
+					return total, err
+				}
+				for _, pt := range overlapPoints {
+					if _, dup := hotTimestamps[pt.timestamp]; !dup {
+						seriesDeleted++
+					}
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+s.tables.pointBlocks+` WHERE series_id = ? AND end_nano < ?`, item.id, cutoff); err != nil {
+				return total, err
+			}
+
+			// 2. Straddling boundary blocks (start_nano < cutoff AND end_nano >= cutoff):
+			// decode and rewrite only these boundary blocks.
+			type boundaryBlock struct {
+				startNano int64
+				endNano   int64
+				count     int
+				codec     int
+				checksum  int64
+				payload   []byte
+				axisID    sql.NullInt64
+			}
+			bRows, err := tx.QueryContext(ctx, fmt.Sprintf(
+				`SELECT start_nano, end_nano, point_count, codec, checksum, payload, axis_id FROM %s
+				 WHERE series_id = ? AND start_nano < ? AND end_nano >= ? ORDER BY start_nano`,
+				s.tables.pointBlocks,
+			), item.id, cutoff, cutoff)
+			if err != nil {
+				return total, err
+			}
+			var boundaries []boundaryBlock
+			for bRows.Next() {
+				var b boundaryBlock
+				if err := bRows.Scan(&b.startNano, &b.endNano, &b.count, &b.codec, &b.checksum, &b.payload, &b.axisID); err != nil {
+					_ = bRows.Close()
+					return total, err
+				}
+				b.payload = append([]byte(nil), b.payload...)
+				boundaries = append(boundaries, b)
+			}
+			if err := bRows.Err(); err != nil {
+				_ = bRows.Close()
+				return total, err
+			}
+			if err := bRows.Close(); err != nil {
+				return total, err
+			}
+			for _, b := range boundaries {
+				pts, err := s.decodeSQLitePointBlockFromStorage(ctx, tx, b.codec, b.count, uint32(b.checksum), b.payload, b.axisID)
+				if err != nil {
+					return total, fmt.Errorf("metric: decode SQLite V4 delete boundary series=%d start=%d: %w", item.id, b.startNano, err)
+				}
+				if len(pts) == 0 || pts[0].timestamp != b.startNano || pts[len(pts)-1].timestamp != b.endNano {
+					return total, fmt.Errorf("metric: SQLite V4 delete boundary mismatch for series=%d start=%d", item.id, b.startNano)
+				}
+				kept := make([]sqliteV4BlockPoint, 0, len(pts))
+				for _, pt := range pts {
+					if pt.timestamp < cutoff {
+						if _, dup := hotTimestamps[pt.timestamp]; !dup {
+							seriesDeleted++
+						}
+					} else {
+						kept = append(kept, pt)
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM `+s.tables.pointBlocks+` WHERE series_id = ? AND start_nano = ?`, item.id, b.startNano); err != nil {
+					return total, err
+				}
+				if err := s.writeSQLiteV4BlocksTx(ctx, tx, item.id, kept); err != nil {
+					return total, err
+				}
+			}
 		}
+
 		deleteHotSQL := `DELETE FROM ` + s.tables.pointValues + ` WHERE series_id = ?`
 		if beforeNano != nil {
 			deleteHotSQL += ` AND ts_nano < ?`
@@ -981,12 +1115,134 @@ func (s *Store) deleteSQLiteV4PointsTx(ctx context.Context, tx *sql.Tx, filter Q
 		if _, err := tx.ExecContext(ctx, deleteHotSQL, hotArgs...); err != nil {
 			return total, err
 		}
-		if err := s.writeSQLiteV4BlocksTx(ctx, tx, item.id, kept); err != nil {
-			return total, err
-		}
-		total += int64(len(deletedTimestamps))
+		total += seriesDeleted
 	}
 	return total, nil
+}
+
+func (s *Store) latestSQLiteV4PointBefore(ctx context.Context, metricName, entityID string, beforeNano int64) (Point, bool, error) {
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Point{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	series, err := s.sqliteV4MatchingSeries(ctx, tx, metricName, entityID, nil)
+	if err != nil || len(series) == 0 {
+		return Point{}, false, err
+	}
+
+	var best sqliteV4StoredPoint
+	found := false
+	betterPoint := func(candidate sqliteV4StoredPoint) bool {
+		if !found {
+			return true
+		}
+		if candidate.block.timestamp != best.block.timestamp {
+			return candidate.block.timestamp > best.block.timestamp
+		}
+		if candidate.series.entityID != best.series.entityID {
+			return candidate.series.entityID < best.series.entityID
+		}
+		return candidate.series.tagsJSON < best.series.tagsJSON
+	}
+
+	for _, item := range series {
+		var hotTS int64
+		var hotVal float64
+		var rawLabels any
+		hasHot := false
+		hotErr := tx.QueryRowContext(ctx, fmt.Sprintf(
+			`SELECT ts_nano, value, labels FROM %s WHERE series_id = ? AND ts_nano < ? ORDER BY ts_nano DESC LIMIT 1`,
+			s.tables.pointValues,
+		), item.id, beforeNano).Scan(&hotTS, &hotVal, &rawLabels)
+		if hotErr != nil && !errors.Is(hotErr, sql.ErrNoRows) {
+			return Point{}, false, hotErr
+		}
+		if hotErr == nil {
+			labelsJSON, err := rawTagsToJSON(rawLabels)
+			if err != nil {
+				return Point{}, false, err
+			}
+			hasHot = true
+			cand := sqliteV4StoredPoint{
+				series: item,
+				block:  sqliteV4BlockPoint{timestamp: hotTS, valueBits: math.Float64bits(hotVal), labels: labelsJSON},
+			}
+			if betterPoint(cand) {
+				best = cand
+				found = true
+			}
+		}
+
+		// Inspect only the single newest block with start_nano < beforeNano.
+		var blockStart, blockEnd, checksum int64
+		var count, codec int
+		var payload, axisPayload []byte
+		var axisID, axisCodec, axisChecksum sql.NullInt64
+		blockErr := tx.QueryRowContext(ctx, fmt.Sprintf(
+			`SELECT b.start_nano, b.end_nano, b.point_count, b.codec, b.checksum, b.payload,
+			        b.axis_id, a.codec, a.checksum, a.payload
+			 FROM %s AS b LEFT JOIN %s AS a ON a.id = b.axis_id
+			 WHERE b.series_id = ? AND b.start_nano < ? ORDER BY b.start_nano DESC LIMIT 1`,
+			s.tables.pointBlocks, s.tables.pointAxes,
+		), item.id, beforeNano).Scan(&blockStart, &blockEnd, &count, &codec, &checksum, &payload, &axisID, &axisCodec, &axisChecksum, &axisPayload)
+		if errors.Is(blockErr, sql.ErrNoRows) {
+			continue
+		}
+		if blockErr != nil {
+			return Point{}, false, blockErr
+		}
+		// Skip block decoding when the hot point or an earlier series already
+		// strictly beats this block's maximum possible timestamp (hot wins ties).
+		if hasHot && hotTS >= blockEnd {
+			continue
+		}
+		if found && best.block.timestamp > blockEnd {
+			continue
+		}
+		points, err := s.decodeSQLitePointBlockCached(codec, count, uint32(checksum), payload, axisID, axisCodec, axisChecksum, axisPayload)
+		if err != nil {
+			return Point{}, false, fmt.Errorf("metric: decode SQLite V4 latest block series=%d start=%d: %w", item.id, blockStart, err)
+		}
+		if len(points) == 0 || points[0].timestamp != blockStart || points[len(points)-1].timestamp != blockEnd {
+			return Point{}, false, fmt.Errorf("metric: SQLite V4 block boundary mismatch for series=%d start=%d", item.id, blockStart)
+		}
+		for i := len(points) - 1; i >= 0; i-- {
+			pt := points[i]
+			if pt.timestamp >= beforeNano {
+				continue
+			}
+			// Hot point wins on identical timestamp for the same series.
+			if hasHot && pt.timestamp <= hotTS {
+				break
+			}
+			cand := sqliteV4StoredPoint{series: item, block: pt}
+			if betterPoint(cand) {
+				best = cand
+				found = true
+			}
+			break
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Point{}, false, err
+	}
+	if !found {
+		return Point{}, false, nil
+	}
+	labels, err := decodeMapString(best.block.labels)
+	if err != nil {
+		return Point{}, false, err
+	}
+	return Point{
+		MetricName: best.series.metricName,
+		EntityID:   best.series.entityID,
+		Timestamp:  time.Unix(0, best.block.timestamp).UTC(),
+		Value:      math.Float64frombits(best.block.valueBits),
+		Tags:       cloneStringMap(best.series.tags),
+		Labels:     labels,
+	}, true, nil
 }
 
 func (s *Store) sqliteV4SeriesHasPointsForDelete(ctx context.Context, tx *sql.Tx, seriesID int64, beforeNano *int64) (bool, error) {
@@ -1009,26 +1265,94 @@ func (s *Store) sqliteV4SeriesHasPointsForDelete(ctx context.Context, tx *sql.Tx
 	return exists, err
 }
 
+func (s *Store) sqliteV4SeriesHasPointBetween(ctx context.Context, q querier, seriesID, startNano, endNano int64) (bool, error) {
+	var exists int
+	if err := q.QueryRowContext(ctx, fmt.Sprintf(
+		`SELECT EXISTS(SELECT 1 FROM %s WHERE series_id = ? AND ts_nano >= ? AND ts_nano <= ? LIMIT 1)`,
+		s.tables.pointValues,
+	), seriesID, startNano, endNano).Scan(&exists); err != nil {
+		return false, err
+	}
+	if exists != 0 {
+		return true, nil
+	}
+	// Every point block is guaranteed to contain actual points at both start_nano
+	// and end_nano, so any boundary inside [startNano, endNano] proves presence
+	// without decoding.
+	if err := q.QueryRowContext(ctx, fmt.Sprintf(
+		`SELECT EXISTS(
+			SELECT 1 FROM %s
+			WHERE series_id = ? AND (
+				(start_nano >= ? AND start_nano <= ?) OR
+				(end_nano >= ? AND end_nano <= ?)
+			) LIMIT 1
+		)`, s.tables.pointBlocks,
+	), seriesID, startNano, endNano, startNano, endNano).Scan(&exists); err != nil {
+		return false, err
+	}
+	if exists != 0 {
+		return true, nil
+	}
+	// Only straddling blocks (start_nano < startNano AND end_nano > endNano)
+	// require decoding to check for an interior timestamp.
+	rows, err := q.QueryContext(ctx, fmt.Sprintf(
+		`SELECT b.start_nano, b.end_nano, b.point_count, b.codec, b.checksum, b.payload,
+		        b.axis_id, a.codec, a.checksum, a.payload
+		 FROM %s AS b LEFT JOIN %s AS a ON a.id = b.axis_id
+		 WHERE b.series_id = ? AND b.start_nano < ? AND b.end_nano > ? ORDER BY b.start_nano`,
+		s.tables.pointBlocks, s.tables.pointAxes,
+	), seriesID, startNano, endNano)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var blockStart, blockEnd, checksum int64
+		var count, codec int
+		var payload, axisPayload []byte
+		var axisID, axisCodec, axisChecksum sql.NullInt64
+		if err := rows.Scan(&blockStart, &blockEnd, &count, &codec, &checksum, &payload, &axisID, &axisCodec, &axisChecksum, &axisPayload); err != nil {
+			return false, err
+		}
+		points, err := s.decodeSQLitePointBlockCached(codec, count, uint32(checksum), payload, axisID, axisCodec, axisChecksum, axisPayload)
+		if err != nil {
+			return false, fmt.Errorf("metric: decode SQLite V4 block series=%d start=%d: %w", seriesID, blockStart, err)
+		}
+		for _, pt := range points {
+			if pt.timestamp >= startNano && pt.timestamp <= endNano {
+				return true, nil
+			}
+			if pt.timestamp > endNano {
+				break
+			}
+		}
+	}
+	return false, rows.Err()
+}
+
 func (s *Store) sqliteV4EntityIDs(ctx context.Context, query Query) ([]string, error) {
 	query = query.normalized()
-	series, err := s.sqliteV4MatchingSeries(ctx, s.reader(), query.MetricName, query.EntityID, query.Tags)
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = tx.Rollback() }()
+
+	series, err := s.sqliteV4MatchingSeries(ctx, tx, query.MetricName, query.EntityID, query.Tags)
+	if err != nil {
+		return nil, err
+	}
+	startNano, endNano := query.Start.UnixNano(), query.End.UnixNano()
 	entities := make(map[string]struct{})
 	for _, item := range series {
-		points, err := s.querySQLiteV4Snapshot(ctx, Query{
-			MetricName: item.metricName,
-			EntityID:   item.entityID,
-			Start:      query.Start,
-			End:        query.End,
-			Tags:       item.tags,
-			Limit:      1,
-		})
+		if _, exists := entities[item.entityID]; exists {
+			continue
+		}
+		hasPoint, err := s.sqliteV4SeriesHasPointBetween(ctx, tx, item.id, startNano, endNano)
 		if err != nil {
 			return nil, err
 		}
-		if len(points) > 0 {
+		if hasPoint {
 			entities[item.entityID] = struct{}{}
 		}
 	}
@@ -1036,13 +1360,16 @@ func (s *Store) sqliteV4EntityIDs(ctx context.Context, query Query) ([]string, e
 		if _, exists := entities[item.entityID]; exists {
 			continue
 		}
-		hasRollup, err := s.sqliteV4SeriesHasRollupBetween(ctx, s.reader(), item.id, query.Start.UnixNano(), query.End.UnixNano())
+		hasRollup, err := s.sqliteV4SeriesHasRollupBetween(ctx, tx, item.id, startNano, endNano)
 		if err != nil {
 			return nil, err
 		}
 		if hasRollup {
 			entities[item.entityID] = struct{}{}
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	result := make([]string, 0, len(entities))
 	for entityID := range entities {

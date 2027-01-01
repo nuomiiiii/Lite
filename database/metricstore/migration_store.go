@@ -2,7 +2,11 @@ package metricstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -38,17 +42,62 @@ func configFromFingerprint(fingerprint string, base *MetricStoreConfig) (*Metric
 }
 
 // openSourceStore 打开一个已存在的 metrics 目标库作为数据搬运的源库读取。
-//
-// 使用 autoMigrate=true：GORM 的 AutoMigrate 只新增表/列/索引、从不删除数据，
-// 因此对真实旧库幂等无害；而当源库文件/表不存在（例如老快照记录了 completed
-// 但 metrics.db 缺失）时，可创建空表让后续 ListMetrics 返回空集而非报
-// "no such table"，从而把“无历史可迁移”识别为正常情况而非错误。
+// 严格禁止自动建目录、自动建库或执行 AutoMigrate，避免对源库产生副作用。
 func openSourceStore(ctx context.Context, cfg *MetricStoreConfig) (*metric.Store, error) {
-	metricCfg, err := buildMetricConfig(cfg, true)
+	sourceCfg := *cfg
+	if ResolveDriverFromConfig(sourceCfg.Driver, sourceCfg.DSN) == metric.DriverSQLite {
+		rawDSN := strings.TrimSpace(sourceCfg.DSN)
+		if rawDSN == "" {
+			rawDSN = "./data/metrics.db"
+		}
+		if !metric.IsMemoryDSN(rawDSN) {
+			path := metric.SQLiteFilePath(rawDSN)
+			if path != "" && path != ":memory:" {
+				info, err := os.Stat(path)
+				if err != nil {
+					return nil, err
+				}
+				if info.IsDir() {
+					return nil, fmt.Errorf("source sqlite path %q is a directory", path)
+				}
+				sourceCfg.DSN = sqliteExistingDSN(rawDSN, path)
+			}
+		}
+	}
+	metricCfg, err := buildMetricConfig(&sourceCfg, false)
 	if err != nil {
 		return nil, err
 	}
 	return metric.Open(ctx, metricCfg)
+}
+
+func sqliteExistingDSN(rawDSN, filePath string) string {
+	queryPart := ""
+	if idx := strings.IndexByte(rawDSN, '?'); idx >= 0 {
+		queryPart = rawDSN[idx+1:]
+		if hash := strings.IndexByte(queryPart, '#'); hash >= 0 {
+			queryPart = queryPart[:hash]
+		}
+	}
+	values, err := url.ParseQuery(queryPart)
+	if err != nil {
+		values = url.Values{}
+	}
+	if mode := strings.ToLower(strings.TrimSpace(values.Get("mode"))); mode == "" || mode == "rwc" || mode == "rw" {
+		values.Set("mode", "ro")
+	}
+	values.Set("_txlock", "deferred")
+	return "file:" + filepath.ToSlash(filePath) + "?" + values.Encode()
+}
+
+func isMissingMetricTableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such table") ||
+		strings.Contains(msg, "doesn't exist") ||
+		strings.Contains(msg, "does not exist")
 }
 
 // defaultSQLiteFingerprint 返回默认 SQLite metrics 库（./data/metrics.db）的目标指纹。
@@ -70,6 +119,10 @@ func migrateFromPreviousStore(prevFingerprint string, cfg *MetricStoreConfig, ds
 	ctx := context.Background()
 	src, err := openSourceStore(ctx, prevCfg)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			logger.Infof("metricstore", "Previous metrics store %s does not exist; skipping migration", prevFingerprint)
+			return nil
+		}
 		return fmt.Errorf("open previous metrics store (%s): %w", prevFingerprint, err)
 	}
 	defer src.Close()
@@ -112,6 +165,9 @@ func migrateBetweenStores(ctx context.Context, src, dst *metric.Store, observe s
 
 	defs, err := src.ListMetrics(ctx)
 	if err != nil {
+		if isMissingMetricTableError(err) {
+			return 0, nil
+		}
 		return 0, fmt.Errorf("list source metrics: %w", err)
 	}
 

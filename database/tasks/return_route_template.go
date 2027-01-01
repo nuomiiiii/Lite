@@ -31,7 +31,7 @@ type ReturnRouteTemplateBatchEdit struct {
 
 func ListReturnRouteTemplates() ([]models.ReturnRouteTemplate, error) {
 	var templates []models.ReturnRouteTemplate
-	err := dbcore.GetDBInstance().Order("id ASC").Find(&templates).Error
+	err := dbcore.GetReadDBInstance().Order("id ASC").Find(&templates).Error
 	return templates, err
 }
 

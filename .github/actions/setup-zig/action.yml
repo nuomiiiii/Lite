@@ -5,6 +5,9 @@ inputs:
   zig-version:
     description: Zig version to install.
     default: 0.14.1
+  zig-sha256:
+    description: Expected SHA-256 of zig-x86_64-linux-<version>.tar.xz. Defaults to the official checksum for 0.14.1.
+    default: 24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c
 
 runs:
   using: composite
@@ -13,22 +16,32 @@ runs:
       id: zig-cache
       uses: actions/cache@v4
       with:
-        path: ~/.cache/komari-zig/zig-x86_64-linux-${{ inputs.zig-version }}
-        key: zig-${{ runner.os }}-x86_64-${{ inputs.zig-version }}
+        path: ~/.cache/lite-zig/zig-x86_64-linux-${{ inputs.zig-version }}
+        key: zig-${{ runner.os }}-x86_64-${{ inputs.zig-version }}-${{ inputs.zig-sha256 }}
 
     - name: Download Zig
       if: ${{ steps.zig-cache.outputs.cache-hit != 'true' }}
       shell: bash
+      env:
+        ZIG_VERSION: ${{ inputs.zig-version }}
+        ZIG_SHA256: ${{ inputs.zig-sha256 }}
       run: |
         set -euxo pipefail
-        mkdir -p "$HOME/.cache/komari-zig"
-        curl -fsSL "https://ziglang.org/download/${{ inputs.zig-version }}/zig-x86_64-linux-${{ inputs.zig-version }}.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
-        tar -C "$HOME/.cache/komari-zig" -Jxf "$RUNNER_TEMP/zig.tar.xz"
+        [[ "$ZIG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid zig-version: $ZIG_VERSION" >&2; exit 1; }
+        [[ "$ZIG_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "Invalid zig-sha256: $ZIG_SHA256" >&2; exit 1; }
+        mkdir -p "$HOME/.cache/lite-zig"
+        curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o "$RUNNER_TEMP/zig.tar.xz"
+        echo "${ZIG_SHA256}  $RUNNER_TEMP/zig.tar.xz" | sha256sum -c -
+        tar -C "$HOME/.cache/lite-zig" -Jxf "$RUNNER_TEMP/zig.tar.xz"
 
     - name: Add Zig to PATH
       shell: bash
+      env:
+        ZIG_VERSION: ${{ inputs.zig-version }}
       run: |
-        echo "$HOME/.cache/komari-zig/zig-x86_64-linux-${{ inputs.zig-version }}" >> "$GITHUB_PATH"
+        set -euo pipefail
+        [[ "$ZIG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid zig-version: $ZIG_VERSION" >&2; exit 1; }
+        echo "$HOME/.cache/lite-zig/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
 
     - name: Strip C debug from CGO objects
       shell: bash

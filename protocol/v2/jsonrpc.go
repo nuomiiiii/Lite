@@ -18,6 +18,7 @@ const (
 	MethodAgentMCPRenew     = "agent.mcp.renew"
 	MethodAgentMCPRevoke    = "agent.mcp.revoke"
 	MethodAgentMCPFile      = "agent.mcp.file"
+	MethodAgentMCPTransfer  = "agent.mcp.transfer"
 	MethodAgentPing         = "agent.ping"
 	MethodAgentRoute        = "agent.route"
 	MethodAgentMessage      = "agent.message"
@@ -27,8 +28,9 @@ const (
 	MethodAgentConfigResult = "agent.configResult"
 	MethodAgentPull         = "agent.pull"
 
-	CapabilityMCPFull = "mcp_full"
-	MCPFullVersion    = 1
+	CapabilityMCPFull      = "mcp_full"
+	MCPFullVersion         = 1
+	MCPFileTransferVersion = 2
 )
 
 type Request struct {
@@ -207,6 +209,23 @@ type MCPFileParams struct {
 	ExecutionLeaseDeadline time.Time       `json:"execution_lease_deadline"`
 }
 
+type MCPTransferParams struct {
+	TaskID                 string    `json:"task_id"`
+	TransferID             string    `json:"transfer_id"`
+	LeaseID                string    `json:"lease_id"`
+	OperationID            string    `json:"operation_id"`
+	Direction              string    `json:"direction"`
+	Path                   string    `json:"path"`
+	Size                   int64     `json:"size,omitempty"`
+	Overwrite              bool      `json:"overwrite,omitempty"`
+	ExpectedSHA256         string    `json:"expected_sha256,omitempty"`
+	ChunkBytes             int64     `json:"chunk_bytes"`
+	AgentTicket            string    `json:"agent_ticket"`
+	ExpiresAt              time.Time `json:"expires_at"`
+	OperationDeadline      time.Time `json:"operation_deadline"`
+	ExecutionLeaseDeadline time.Time `json:"execution_lease_deadline"`
+}
+
 type PingParams struct {
 	TaskID uint   `json:"ping_task_id"`
 	Type   string `json:"ping_type"`
@@ -235,6 +254,7 @@ type EventParams struct {
 type RemoteRequestParams struct {
 	RequestID string `json:"request_id"`
 	Ticket    string `json:"ticket"`
+	StartDir  string `json:"start_dir,omitempty"`
 }
 
 type ConfigParams struct {

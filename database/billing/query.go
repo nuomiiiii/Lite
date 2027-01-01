@@ -183,15 +183,15 @@ func GetOverview(ctx context.Context, db *gorm.DB, currency string, now time.Tim
 	if err != nil {
 		return BillingOverview{}, err
 	}
-	if err := BackfillPriceVersionFX(db.WithContext(ctx)); err != nil {
+	if err := backfillPriceVersionFXIfWritable(db.WithContext(ctx)); err != nil {
 		return BillingOverview{}, err
 	}
-	entries, snapshots, coverage, err := queryCalculatedEntries(ctx, db, now, nil, nil, nil, "", "")
+	entries, snapshots, coverage, _, err := queryCalculatedEntries(ctx, db, nil, nil, nil, "", "", false, true)
 	if err != nil {
 		return BillingOverview{}, err
 	}
 	result := BillingOverview{Currency: currency, Timezone: BeijingLocation.String(), CoverageStart: coverage}
-	latest, _, latestErr := LatestFXSnapshot(db.WithContext(ctx))
+	latest, latestRates, latestErr := LatestFXSnapshot(db.WithContext(ctx))
 	if latestErr != nil && latestErr != gorm.ErrRecordNotFound {
 		return result, latestErr
 	}
@@ -300,7 +300,11 @@ func GetOverview(ctx context.Context, db *gorm.DB, currency string, now time.Tim
 		row := periodFromAccumulator(key, *monthTotals[key])
 		result.MonthlyTrend = append(result.MonthlyTrend, row)
 	}
-	remaining, expiring, err := remainingValueSummary(ctx, db, currency, now)
+	liveSet := make(map[string]struct{}, len(meta))
+	for uuid := range meta {
+		liveSet[uuid] = struct{}{}
+	}
+	remaining, expiring, err := remainingValueSummaryWithRates(ctx, db, currency, now, latestRates, liveSet)
 	if err != nil {
 		return result, err
 	}
@@ -315,15 +319,15 @@ func GetServers(ctx context.Context, db *gorm.DB, query ServerQuery) (ServerPage
 	if err != nil {
 		return ServerPage{}, err
 	}
-	if err := BackfillPriceVersionFX(db.WithContext(ctx)); err != nil {
+	if err := backfillPriceVersionFXIfWritable(db.WithContext(ctx)); err != nil {
 		return ServerPage{}, err
 	}
 	query.Page, query.PageSize = normalizePage(query.Page, query.PageSize)
-	entries, snapshots, _, err := queryCalculatedEntries(ctx, db, query.Now, nil, nil, nil, "", "")
+	monthKey := BeijingDay(query.Now).Format("2006-01")
+	entries, snapshots, _, _, err := queryCalculatedEntries(ctx, db, nil, nil, nil, monthKey+"-01", monthKey+"-31", false, false)
 	if err != nil {
 		return ServerPage{}, err
 	}
-	monthKey := BeijingDay(query.Now).Format("2006-01")
 	monthly := map[string]*amountAccumulator{}
 	for _, item := range entries {
 		if item.Category == EntryTypeBaseAccrual {
@@ -346,23 +350,23 @@ func GetServers(ctx context.Context, db *gorm.DB, query ServerQuery) (ServerPage
 		return ServerPage{}, err
 	}
 	var clients []models.Client
-	if err := db.WithContext(ctx).Select("uuid", "name", "region", "region_override", "group", "tags", "weight", "created_at", "expiry_timezone").Find(&clients).Error; err != nil {
+	if err := db.WithContext(ctx).Select(
+		"uuid", "name", "region", "region_override", "group", "tags", "weight", "created_at",
+		"expiry_timezone", "traffic_reset_day", "traffic_reset_time", "traffic_reset_timezone",
+	).Find(&clients).Error; err != nil {
 		return ServerPage{}, err
 	}
 	clientByID := make(map[string]models.Client, len(clients))
 	for _, client := range clients {
 		clientByID[client.UUID] = client
 	}
+	meta := buildClientBillingMeta(clients)
 	latestSnapshot, latestRates, latestErr := LatestFXSnapshot(db.WithContext(ctx))
 	_ = latestSnapshot
 	if latestErr != nil && latestErr != gorm.ErrRecordNotFound {
 		return ServerPage{}, latestErr
 	}
 	billable, err := listBillableVersions(ctx, db, nil, nil)
-	if err != nil {
-		return ServerPage{}, err
-	}
-	meta, err := loadClientBillingMeta(ctx, db, nil)
 	if err != nil {
 		return ServerPage{}, err
 	}
@@ -587,11 +591,11 @@ func getPeriods(ctx context.Context, db *gorm.DB, query PeriodQuery, monthly boo
 	if err != nil {
 		return PeriodPage{}, err
 	}
-	if err := BackfillPriceVersionFX(db.WithContext(ctx)); err != nil {
+	if err := backfillPriceVersionFXIfWritable(db.WithContext(ctx)); err != nil {
 		return PeriodPage{}, err
 	}
 	query.Page, query.PageSize = normalizePage(query.Page, query.PageSize)
-	entries, snapshots, coverage, err := queryCalculatedEntries(ctx, db, query.Now, query.Clients, query.Types, query.NativeCurrencies, "", "")
+	entries, snapshots, coverage, _, err := queryCalculatedEntries(ctx, db, query.Clients, query.Types, query.NativeCurrencies, "", "", false, true)
 	if err != nil {
 		return PeriodPage{}, err
 	}
@@ -749,11 +753,7 @@ func GetEntries(ctx context.Context, db *gorm.DB, query EntryQuery) (EntryPage, 
 	if query.Client != "" {
 		clients = []string{query.Client}
 	}
-	entries, snapshots, coverage, err := queryCalculatedEntries(ctx, db, query.Now, clients, query.Types, nil, query.From, query.To)
-	if err != nil {
-		return EntryPage{}, err
-	}
-	voidedIDs, err := reversedOriginalIDs(ctx, db, clients)
+	entries, snapshots, coverage, voidedIDs, err := queryCalculatedEntries(ctx, db, clients, query.Types, nil, query.From, query.To, true, true)
 	if err != nil {
 		return EntryPage{}, err
 	}
@@ -938,11 +938,9 @@ func committedBaseEntryRows(ctx context.Context, db *gorm.DB, query EntryQuery, 
 	return rows, nil
 }
 
-func queryCalculatedEntries(ctx context.Context, db *gorm.DB, now time.Time, clients, types, nativeCurrencies []string, from, to string) ([]calculatedEntry, map[uint64]map[string]string, *time.Time, error) {
-	if err := EnsureAccruedThrough(ctx, db, yesterdayInBeijing(now)); err != nil {
-		return nil, nil, nil, err
-	}
+func queryCalculatedEntries(ctx context.Context, db *gorm.DB, clients, types, nativeCurrencies []string, from, to string, needVoided, needCoverage bool) ([]calculatedEntry, map[uint64]map[string]string, *time.Time, map[uint64]struct{}, error) {
 	query := db.WithContext(ctx).Order("occurred_at ASC, id ASC").
+		Where("type <> ?", EntryTypeBaseAccrual).
 		Where(existingClientCondition("billing_entries.client"))
 	if len(clients) > 0 {
 		query = query.Where("client IN ?", clients)
@@ -963,39 +961,7 @@ func queryCalculatedEntries(ctx context.Context, db *gorm.DB, now time.Time, cli
 	}
 	var stored []models.BillingEntry
 	if err := query.Find(&stored).Error; err != nil {
-		return nil, nil, nil, err
-	}
-	current, err := CurrentDayAccruals(ctx, db, now)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	clientSet := stringSet(clients)
-	nativeSet := stringSet(CanonicalNativeCurrencies(nativeCurrencies))
-	for _, entry := range current {
-		if len(clientSet) > 0 {
-			if _, ok := clientSet[entry.Client]; !ok {
-				continue
-			}
-		}
-		if len(nativeCurrencies) > 0 {
-			if len(nativeSet) == 0 {
-				continue
-			}
-			canonical, ok := NormalizeCurrency(entry.OriginalCurrency)
-			if !ok {
-				canonical = entry.OriginalCurrency
-			}
-			if _, match := nativeSet[canonical]; !match {
-				continue
-			}
-		}
-		if from != "" && entry.Day < from {
-			continue
-		}
-		if to != "" && entry.Day > to {
-			continue
-		}
-		stored = append(stored, entry)
+		return nil, nil, nil, nil, err
 	}
 	originalTypes := map[uint64]string{}
 	for _, entry := range stored {
@@ -1004,9 +970,14 @@ func queryCalculatedEntries(ctx context.Context, db *gorm.DB, now time.Time, cli
 		}
 	}
 	typeSet := stringSet(types)
-	voidedIDs, err := reversedOriginalIDs(ctx, db, clients)
-	if err != nil {
-		return nil, nil, nil, err
+	_, wantVoidedFilter := typeSet["voided"]
+	var voidedIDs map[uint64]struct{}
+	if needVoided || wantVoidedFilter {
+		var err error
+		voidedIDs, err = reversedOriginalIDs(ctx, db, clients)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
 	}
 	calculated := make([]calculatedEntry, 0, len(stored))
 	snapshotIDs := map[uint64]struct{}{}
@@ -1033,7 +1004,7 @@ func queryCalculatedEntries(ctx context.Context, db *gorm.DB, now time.Time, cli
 		}
 		var rows []models.BillingFXSnapshot
 		if err := db.WithContext(ctx).Where("id IN ?", ids).Find(&rows).Error; err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		for _, row := range rows {
 			rates, parseErr := ParseRatesJSON(row.RatesJSON)
@@ -1042,8 +1013,15 @@ func queryCalculatedEntries(ctx context.Context, db *gorm.DB, now time.Time, cli
 			}
 		}
 	}
-	coverage, err := coverageStart(ctx, db)
-	return calculated, snapshots, coverage, err
+	var coverage *time.Time
+	if needCoverage {
+		var err error
+		coverage, err = coverageStart(ctx, db)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+	}
+	return calculated, snapshots, coverage, voidedIDs, nil
 }
 
 func reversedOriginalIDs(ctx context.Context, db *gorm.DB, clients []string) (map[uint64]struct{}, error) {
@@ -1303,20 +1281,15 @@ type RemainingAmount struct {
 
 func RemainingByClient(ctx context.Context, db *gorm.DB, now time.Time) (map[string]RemainingAmount, error) {
 	now = normalizedNow(now)
-	_, rates, err := LatestFXSnapshot(db.WithContext(ctx))
-	if err != nil && err != gorm.ErrRecordNotFound {
-		return nil, err
-	}
 	var versions []models.BillingPriceVersion
-	if err := db.WithContext(ctx).Where("effective_to IS NULL").Find(&versions).Error; err != nil {
+	if err := db.WithContext(ctx).
+		Where("effective_to IS NULL AND price_micros > 0 AND billing_cycle_days > 0 AND currency_valid = ?", true).
+		Find(&versions).Error; err != nil {
 		return nil, err
 	}
 	out := make(map[string]RemainingAmount, len(versions))
 	for _, version := range versions {
-		if !version.CurrencyValid || version.PriceMicros <= 0 || version.BillingCycleDays <= 0 {
-			continue
-		}
-		value, _ := remainingValue(version, version.Currency, rates, now)
+		value, _ := remainingValue(version, version.Currency, nil, now)
 		if value == nil {
 			continue
 		}
@@ -1330,15 +1303,18 @@ func remainingValueSummary(ctx context.Context, db *gorm.DB, currency string, no
 	if err != nil && err != gorm.ErrRecordNotFound {
 		return 0, 0, err
 	}
-	var versions []models.BillingPriceVersion
-	if err := db.WithContext(ctx).Where("effective_to IS NULL").Find(&versions).Error; err != nil {
-		return 0, 0, err
-	}
 	var live []string
 	if err := db.WithContext(ctx).Model(&models.Client{}).Pluck("uuid", &live).Error; err != nil {
 		return 0, 0, err
 	}
-	liveSet := stringSet(live)
+	return remainingValueSummaryWithRates(ctx, db, currency, now, rates, stringSet(live))
+}
+
+func remainingValueSummaryWithRates(ctx context.Context, db *gorm.DB, currency string, now time.Time, rates map[string]string, liveSet map[string]struct{}) (int64, int, error) {
+	var versions []models.BillingPriceVersion
+	if err := db.WithContext(ctx).Where("effective_to IS NULL").Find(&versions).Error; err != nil {
+		return 0, 0, err
+	}
 	var total int64
 	expiring := 0
 	for _, version := range versions {

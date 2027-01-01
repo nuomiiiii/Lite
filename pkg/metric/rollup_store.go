@@ -1015,24 +1015,38 @@ func (s *Store) mergeRollupBucketsModeTx(ctx context.Context, metricName string,
 	if !s.sqliteStorageV4 {
 		stmt = s.rollupUpsertSQL()
 	}
+	var seriesIDs map[string]int64
+	var rollupUpsertStmt *sql.Stmt
+	if s.sqliteStorageV4 {
+		seriesIDs = make(map[string]int64)
+		var err error
+		rollupUpsertStmt, err = s.prepareSQLiteV8RollupUpsertTx(ctx, tx)
+		if err != nil {
+			return 0, err
+		}
+		defer rollupUpsertStmt.Close()
+	}
 	resolution := interval.Nanoseconds()
 	createdAt := time.Now().UTC().UnixNano()
 	for _, key := range keys {
 		bucket := buckets[key]
-		existing, err := s.readRollupBucketTx(ctx, metricName, key.entityID, key.tagsHash, interval, key.bucket, tx)
-		if err != nil {
-			return 0, err
-		}
-		if existing != nil && !replaceExisting {
-			existing.mergeStored(bucket)
-			bucket = existing
+		if !replaceExisting {
+			existing, err := s.readRollupBucketTx(ctx, metricName, key.entityID, key.tagsHash, interval, key.bucket, tx)
+			if err != nil {
+				return 0, err
+			}
+			if existing != nil {
+				existing.mergeStored(bucket)
+				bucket = existing
+			}
 		}
 		tagsJSON := bucket.tagsJSON
 		if tagsJSON == "" {
 			tagsJSON = "{}"
 		}
+		var err error
 		if s.sqliteStorageV4 {
-			err = s.upsertSQLiteV8RollupValueTx(ctx, tx, metricName, key, tagsJSON, resolution, bucket, createdAt)
+			err = s.upsertSQLiteV8RollupValueCachedTx(ctx, tx, rollupUpsertStmt, seriesIDs, metricName, key, tagsJSON, resolution, bucket, createdAt)
 		} else {
 			_, err = tx.ExecContext(ctx, stmt,
 				metricName, key.entityID, key.tagsHash, tagsJSON, resolution, key.bucket,
@@ -1079,6 +1093,17 @@ func (s *Store) writeRollupBucketsWithMergePointTx(ctx context.Context, metricNa
 	stmt := ""
 	if !s.sqliteStorageV4 {
 		stmt = s.rollupUpsertSQL()
+	}
+	var seriesIDs map[string]int64
+	var rollupUpsertStmt *sql.Stmt
+	if s.sqliteStorageV4 {
+		seriesIDs = make(map[string]int64)
+		var err error
+		rollupUpsertStmt, err = s.prepareSQLiteV8RollupUpsertTx(ctx, tx)
+		if err != nil {
+			return 0, err
+		}
+		defer rollupUpsertStmt.Close()
 	}
 	resNano := interval.Nanoseconds()
 	now := time.Now().UTC().UnixNano()
@@ -1128,7 +1153,7 @@ func (s *Store) writeRollupBucketsWithMergePointTx(ctx context.Context, metricNa
 		// Column order must match rollupColumns in dialect_rollup.go
 		var err error
 		if s.sqliteStorageV4 {
-			err = s.upsertSQLiteV8RollupValueTx(ctx, tx, metricName, k, tagsJSON, resNano, b, now)
+			err = s.upsertSQLiteV8RollupValueCachedTx(ctx, tx, rollupUpsertStmt, seriesIDs, metricName, k, tagsJSON, resNano, b, now)
 		} else {
 			_, err = tx.ExecContext(ctx, stmt,
 				metricName, k.entityID, k.tagsHash, tagsJSON, resNano, k.bucket,

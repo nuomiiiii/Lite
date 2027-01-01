@@ -3,6 +3,7 @@ package notifier
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -369,4 +370,156 @@ func TestPersistLoadClientEvaluationsRejectsStaleRuleSnapshot(t *testing.T) {
 			assert.Zero(t, count)
 		})
 	}
+}
+
+func TestPersistLoadClientEvaluationsSkipsNoOpWritesForHealthyClients(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "load-noop.db")
+	rwDSN := "file:" + filepath.ToSlash(dbPath) + "?mode=rwc&_journal_mode=WAL"
+	roDSN := "file:" + filepath.ToSlash(dbPath) + "?mode=ro&_query_only=1"
+
+	writeDB, err := gorm.Open(sqlite.Open(rwDSN), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	rwSQL, err := writeDB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rwSQL.Close() })
+	require.NoError(t, writeDB.AutoMigrate(&models.Client{}, &models.LoadNotification{}, &models.LoadNotificationState{}))
+
+	readDB, err := gorm.Open(sqlite.Open(roDSN), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	roSQL, err := readDB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = roSQL.Close() })
+
+	require.NoError(t, writeDB.Create([]models.Client{
+		{UUID: "client-new", Token: "tok-new"},
+		{UUID: "client-clean", Token: "tok-clean"},
+		{UUID: "client-silenced", Token: "tok-silenced"},
+	}).Error)
+	rule := models.LoadNotification{
+		Name: "CPU", Clients: models.StringArray{"client-new", "client-clean", "client-silenced"},
+		Metric: "cpu", Threshold: 80, Ratio: 0.8, Interval: 1,
+	}
+	require.NoError(t, writeDB.Create(&rule).Error)
+	fp := models.LoadNotificationRuleFingerprint(rule)
+	now := time.Date(2026, 8, 13, 8, 0, 0, 0, time.UTC)
+	until := now.Add(24 * time.Hour)
+
+	// Seed an already-clean inactive row and an inactive row carrying a leftover silence.
+	require.NoError(t, writeDB.Create([]models.LoadNotificationState{
+		{NotificationID: rule.Id, Client: "client-clean", RuleFingerprint: fp, AlertActive: false, LastEvaluatedAt: now.Add(-time.Hour)},
+		{NotificationID: rule.Id, Client: "client-silenced", RuleFingerprint: fp, AlertActive: false, LastEvaluatedAt: now.Add(-time.Hour), SilencedUntil: &until},
+	}).Error)
+
+	// Passing readDB as BOTH readDB and writeDB proves zero SQLite write
+	// transactions are attempted when all assigned clients are healthy and clean.
+	notify, current, err := persistLoadClientEvaluationsWithPools(readDB, readDB, rule, []loadClientEvaluation{
+		{client: "client-new", active: false, latestValue: 12, matchedSamples: 0, totalSamples: 5},
+		{client: "client-clean", active: false, latestValue: 15, matchedSamples: 0, totalSamples: 5},
+		{client: "client-silenced", active: false, latestValue: 18, matchedSamples: 0, totalSamples: 5},
+	}, now)
+	require.NoError(t, err)
+	assert.True(t, current)
+	assert.Empty(t, notify)
+
+	// Verify no row was created for client-new and existing clean/silenced rows are intact.
+	var states []models.LoadNotificationState
+	require.NoError(t, readDB.Order("client ASC").Find(&states).Error)
+	require.Len(t, states, 2)
+	assert.Equal(t, "client-clean", states[0].Client)
+	assert.Equal(t, now.Add(-time.Hour), states[0].LastEvaluatedAt.UTC())
+	assert.Equal(t, "client-silenced", states[1].Client)
+	require.NotNil(t, states[1].SilencedUntil)
+	assert.Equal(t, until, states[1].SilencedUntil.UTC())
+
+	// Transitioning one client to active MUST open the write pool and persist only the active client.
+	notify, current, err = persistLoadClientEvaluationsWithPools(readDB, writeDB, rule, []loadClientEvaluation{
+		{client: "client-new", active: false, latestValue: 12, matchedSamples: 0, totalSamples: 5},
+		{client: "client-clean", active: true, latestValue: 92, matchedSamples: 5, totalSamples: 5},
+		{client: "client-silenced", active: false, latestValue: 18, matchedSamples: 0, totalSamples: 5},
+	}, now.Add(time.Minute))
+	require.NoError(t, err)
+	assert.True(t, current)
+	assert.Equal(t, []string{"client-clean"}, notify)
+
+	states = nil
+	require.NoError(t, readDB.Order("client ASC").Find(&states).Error)
+	require.Len(t, states, 2, "client-new must still have no row while inactive")
+	assert.Equal(t, "client-clean", states[0].Client)
+	assert.True(t, states[0].AlertActive)
+	assert.Equal(t, now.Add(time.Minute), states[0].LastEvaluatedAt.UTC())
+	assert.Equal(t, "client-silenced", states[1].Client)
+	assert.Equal(t, now.Add(-time.Hour), states[1].LastEvaluatedAt.UTC(), "clean silenced sibling must not be rewritten")
+
+	// Transitioning active -> inactive (not yet notified) clears AlertActive/ActiveSince,
+	// and the subsequent healthy tick returns to zero-write mode.
+	notify, current, err = persistLoadClientEvaluationsWithPools(readDB, writeDB, rule, []loadClientEvaluation{
+		{client: "client-new", active: false},
+		{client: "client-clean", active: false, latestValue: 20},
+		{client: "client-silenced", active: false},
+	}, now.Add(2*time.Minute))
+	require.NoError(t, err)
+	assert.True(t, current)
+	assert.Empty(t, notify)
+
+	notify, current, err = persistLoadClientEvaluationsWithPools(readDB, readDB, rule, []loadClientEvaluation{
+		{client: "client-new", active: false},
+		{client: "client-clean", active: false, latestValue: 19},
+		{client: "client-silenced", active: false},
+	}, now.Add(3*time.Minute))
+	require.NoError(t, err)
+	assert.True(t, current)
+	assert.Empty(t, notify)
+
+	// Stale RuleFingerprint on an inactive row MUST trigger a write to reset it,
+	// and leftover unassigned rows MUST still be cleaned up.
+	require.NoError(t, writeDB.Create(&models.Client{UUID: "client-removed", Token: "tok-removed"}).Error)
+	require.NoError(t, writeDB.Create(&models.LoadNotificationState{
+		NotificationID: rule.Id, Client: "client-removed", RuleFingerprint: fp, AlertActive: false, LastEvaluatedAt: now,
+	}).Error)
+	require.NoError(t, writeDB.Model(&models.LoadNotificationState{}).
+		Where("notification_id = ? AND client = ?", rule.Id, "client-silenced").
+		Update("rule_fingerprint", "stale-fp").Error)
+
+	notify, current, err = persistLoadClientEvaluationsWithPools(readDB, writeDB, rule, []loadClientEvaluation{
+		{client: "client-new", active: false},
+		{client: "client-clean", active: false},
+		{client: "client-silenced", active: false},
+	}, now.Add(4*time.Minute))
+	require.NoError(t, err)
+	assert.True(t, current)
+	assert.Empty(t, notify)
+
+	var removedCount int64
+	require.NoError(t, readDB.Model(&models.LoadNotificationState{}).Where("client = ?", "client-removed").Count(&removedCount).Error)
+	assert.Zero(t, removedCount, "unassigned client state must be deleted")
+	var silencedState models.LoadNotificationState
+	require.NoError(t, readDB.First(&silencedState, "notification_id = ? AND client = ?", rule.Id, "client-silenced").Error)
+	assert.Equal(t, fp, silencedState.RuleFingerprint)
+	assert.Nil(t, silencedState.SilencedUntil, "stale rule fingerprint silence must be cleared")
+
+	// A recovered row waiting on notification provider retry (RecoveryPending=true,
+	// AlertActive=false, ActiveSince=nil, matching RuleFingerprint) must also skip
+	// redundant SQLite writes while still remaining visible to pending recovery queries.
+	alertedAt := now.Add(3 * time.Minute)
+	require.NoError(t, writeDB.Model(&models.LoadNotificationState{}).
+		Where("notification_id = ? AND client = ?", rule.Id, "client-clean").
+		Updates(map[string]any{
+			"alert_active":     false,
+			"active_since":     nil,
+			"recovery_pending": true,
+			"last_notified":    alertedAt,
+		}).Error)
+
+	notify, current, err = persistLoadClientEvaluationsWithPools(readDB, readDB, rule, []loadClientEvaluation{
+		{client: "client-new", active: false},
+		{client: "client-clean", active: false},
+		{client: "client-silenced", active: false},
+	}, now.Add(5*time.Minute))
+	require.NoError(t, err)
+	assert.True(t, current)
+	assert.Empty(t, notify)
+
+	pendingRecoveries, err := pendingLoadRecoveryClientsWithDB(readDB, rule.Id)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"client-clean"}, pendingRecoveries)
 }

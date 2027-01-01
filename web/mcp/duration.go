@@ -101,10 +101,7 @@ func ParseDurationMinutes(raw any) (int, error) {
 		return normalizeDurationMinutes(int(value))
 	case string:
 		trimmed := strings.TrimSpace(value)
-		if trimmed == "" {
-			return 0, ErrDurationMinutesInvalid(trimmed)
-		}
-		if strings.ContainsAny(trimmed, ".eE") {
+		if trimmed == "" || strings.ContainsAny(trimmed, ".eE") {
 			return 0, ErrDurationInvalid
 		}
 		parsed, err := strconv.Atoi(trimmed)
@@ -115,13 +112,6 @@ func ParseDurationMinutes(raw any) (int, error) {
 	default:
 		return 0, ErrDurationInvalid
 	}
-}
-
-func ErrDurationMinutesInvalid(raw string) error {
-	if raw == "" {
-		return ErrDurationInvalid
-	}
-	return ErrDurationInvalid
 }
 
 func normalizeDurationMinutes(value int) (int, error) {

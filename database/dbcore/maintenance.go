@@ -61,13 +61,51 @@ func ReclaimSpace(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("get main database connection: %w", err)
 	}
+	return reclaimSQLiteSpace(ctx, db)
+}
+
+func reclaimSQLiteSpace(ctx context.Context, db *sql.DB) error {
 	if err := checkpointSQLiteWAL(ctx, db); err != nil {
 		return err
 	}
-	if _, err := db.ExecContext(ctx, "VACUUM"); err != nil {
+	// Enable incremental auto-vacuum on existing databases during the next full
+	// VACUUM so routine cleanup can reclaim freelist pages incrementally.
+	// Execute both on the same SQLite connection via a single statement batch.
+	if _, err := db.ExecContext(ctx, "PRAGMA auto_vacuum = INCREMENTAL; VACUUM;"); err != nil {
 		return fmt.Errorf("vacuum main database: %w", err)
 	}
 	return checkpointSQLiteWAL(ctx, db)
+}
+
+// OptimizeMainDB runs lightweight SQLite query-planner statistics refresh and,
+// when incremental auto-vacuum is active, reclaims a bounded slice of freelist
+// pages without blocking concurrent readers.
+func OptimizeMainDB(ctx context.Context) {
+	if !flags.IsSQLite() || instance == nil {
+		return
+	}
+	if !maintenanceMu.TryLock() {
+		return
+	}
+	defer maintenanceMu.Unlock()
+
+	db, err := instance.DB()
+	if err != nil {
+		return
+	}
+	optimizeSQLiteDB(ctx, db)
+}
+
+func optimizeSQLiteDB(ctx context.Context, db *sql.DB) {
+	_, _ = db.ExecContext(ctx, "PRAGMA optimize;")
+	var autoVacuum int
+	if err := db.QueryRowContext(ctx, "PRAGMA auto_vacuum;").Scan(&autoVacuum); err == nil && autoVacuum == 2 {
+		if rows, err := db.QueryContext(ctx, "PRAGMA incremental_vacuum(128);"); err == nil {
+			for rows.Next() {
+			}
+			_ = rows.Close()
+		}
+	}
 }
 
 func checkpointSQLiteWAL(ctx context.Context, db *sql.DB) error {

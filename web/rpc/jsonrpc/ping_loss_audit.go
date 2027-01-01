@@ -52,16 +52,23 @@ func pingLossDeleteAudit(items []pingLossAuditSubject) (level, key string, param
 }
 
 func recordPingLossSaves(ctx context.Context, items []*models.PingLossNotification) {
-	subjects := make([]pingLossAuditSubject, 0, len(items))
+	valid := make([]*models.PingLossNotification, 0, len(items))
 	for _, item := range items {
-		if item == nil {
-			continue
+		if item != nil {
+			valid = append(valid, item)
 		}
+	}
+	subjects := make([]pingLossAuditSubject, 0, len(valid))
+	if len(valid) == 1 {
 		subjects = append(subjects, pingLossAuditSubject{
-			id:   item.Id,
-			name: clients.DisplayName(item.Client),
-			task: pingTaskAuditName(item.TaskId),
+			id:   valid[0].Id,
+			name: clients.DisplayName(valid[0].Client),
+			task: pingTaskAuditName(valid[0].TaskId),
 		})
+	} else {
+		for _, item := range valid {
+			subjects = append(subjects, pingLossAuditSubject{id: item.Id})
+		}
 	}
 	level, key, params := pingLossSaveAudit(subjects)
 	writePingLossAudit(ctx, level, key, params)
@@ -85,7 +92,7 @@ func loadPingLossAuditSubjects(ids []uint) []pingLossAuditSubject {
 		return nil
 	}
 	var rows []models.PingLossNotification
-	err := dbcore.GetDBInstance().Select("id", "client", "task_id").Where("id IN ?", ids).Find(&rows).Error
+	err := dbcore.GetReadDBInstance().Select("id", "client", "task_id").Where("id IN ?", ids).Find(&rows).Error
 	if err != nil || len(rows) == 0 {
 		if len(ids) == 1 {
 			label := "#" + strconv.FormatUint(uint64(ids[0]), 10)
@@ -98,12 +105,16 @@ func loadPingLossAuditSubjects(ids []uint) []pingLossAuditSubject {
 		return subjects
 	}
 	subjects := make([]pingLossAuditSubject, 0, len(rows))
-	for _, row := range rows {
+	if len(rows) == 1 {
 		subjects = append(subjects, pingLossAuditSubject{
-			id:   row.Id,
-			name: clients.DisplayName(row.Client),
-			task: pingTaskAuditName(row.TaskId),
+			id:   rows[0].Id,
+			name: clients.DisplayName(rows[0].Client),
+			task: pingTaskAuditName(rows[0].TaskId),
 		})
+	} else {
+		for _, row := range rows {
+			subjects = append(subjects, pingLossAuditSubject{id: row.Id})
+		}
 	}
 	return subjects
 }
@@ -113,7 +124,7 @@ func pingTaskAuditName(id uint) string {
 		return ""
 	}
 	var task models.PingTask
-	err := dbcore.GetDBInstance().Select("name").Where("id = ?", id).Take(&task).Error
+	err := dbcore.GetReadDBInstance().Select("name").Where("id = ?", id).Take(&task).Error
 	name := strings.TrimSpace(task.Name)
 	if err != nil || name == "" {
 		return "#" + strconv.FormatUint(uint64(id), 10)

@@ -406,6 +406,187 @@ func TestEnqueueMCPEventTTLFollowsOperationDeadline(t *testing.T) {
 	}
 }
 
+func TestMCPTransferV2EventLifecycle(t *testing.T) {
+	v2EventMu.Lock()
+	original := v2EventQueues
+	v2EventQueues = make(map[string]*v2EventQueue)
+	v2EventMu.Unlock()
+	t.Cleanup(func() {
+		v2EventMu.Lock()
+		v2EventQueues = original
+		v2EventMu.Unlock()
+		SetExpiredV2ExecHandler(nil)
+	})
+
+	deadline := time.Now().UTC().Add(2 * time.Second)
+	ev1 := EnqueueV2Event("node-tr", v2.MethodAgentMCPTransfer, v2.MCPTransferParams{
+		TaskID:            "op_tr_1",
+		TransferID:        "tr_01",
+		LeaseID:           "ls_a",
+		OperationID:       "op_tr_1",
+		OperationDeadline: deadline,
+	})
+	ev2 := EnqueueV2Event("node-tr", v2.MethodAgentMCPTransfer, v2.MCPTransferParams{
+		TaskID:            "op_tr_2",
+		TransferID:        "tr_02",
+		LeaseID:           "ls_b",
+		OperationID:       "op_tr_2",
+		OperationDeadline: time.Now().UTC().Add(2 * time.Minute),
+	})
+	if ev1.ID == "" || ev2.ID == "" {
+		t.Fatal("transfer events were not queued")
+	}
+	if ttl := ev1.ExpiresAt.Sub(ev1.CreatedAt); ttl < time.Second || ttl > 3*time.Second {
+		t.Fatalf("transfer event ttl = %s, want around 2s", ttl)
+	}
+	if MCPTaskID(ev1) != "op_tr_1" || MCPEventLeaseID(ev1) != "ls_a" {
+		t.Fatalf("task=%q lease=%q", MCPTaskID(ev1), MCPEventLeaseID(ev1))
+	}
+
+	// Remove by task ID drops ev1 only.
+	RemoveV2EventsByTaskID("node-tr", "op_tr_1")
+	removedByLease := RemoveMCPWorkEventsByLeaseID("ls_b")
+	if len(removedByLease) != 1 || MCPTaskID(removedByLease[0].Event) != "op_tr_2" {
+		t.Fatalf("RemoveMCPWorkEventsByLeaseID removed = %#v", removedByLease)
+	}
+	if left := TakeV2Events("node-tr", nil, 8); len(left) != 0 {
+		t.Fatalf("expected empty queue, got %#v", left)
+	}
+
+	// Expired transfer event invokes expiredV2ExecHandler.
+	var expiredUUID, expiredTask string
+	SetExpiredV2ExecHandler(func(uuid, taskID string) {
+		expiredUUID = uuid
+		expiredTask = taskID
+	})
+	ev3 := EnqueueV2Event("node-tr", v2.MethodAgentMCPTransfer, v2.MCPTransferParams{
+		TaskID:      "op_tr_exp",
+		TransferID:  "tr_03",
+		LeaseID:     "ls_c",
+		OperationID: "op_tr_exp",
+	})
+	if ev3.ID == "" {
+		t.Fatal("ev3 was not queued")
+	}
+	v2EventMu.Lock()
+	v2EventQueues["node-tr"].events[0].ExpiresAt = time.Now().UTC().Add(-time.Second)
+	v2EventMu.Unlock()
+	SweepExpiredV2Events()
+	if expiredUUID != "node-tr" || expiredTask != "op_tr_exp" {
+		t.Fatalf("expired handler uuid=%q task=%q", expiredUUID, expiredTask)
+	}
+}
+
+func TestEnqueueV2EventDeferredDelaysExpiredCallbackUntilInvoked(t *testing.T) {
+	v2EventMu.Lock()
+	original := v2EventQueues
+	v2EventQueues = make(map[string]*v2EventQueue)
+	v2EventMu.Unlock()
+	t.Cleanup(func() {
+		v2EventMu.Lock()
+		v2EventQueues = original
+		v2EventMu.Unlock()
+		SetExpiredV2ExecHandler(nil)
+	})
+
+	calls := 0
+	var gotUUID, gotTask string
+	SetExpiredV2ExecHandler(func(uuid, taskID string) {
+		calls++
+		gotUUID = uuid
+		gotTask = taskID
+	})
+
+	first := EnqueueV2Event("node-defer", v2.MethodAgentExec, v2.ExecParams{TaskID: "task-old"})
+	if first.ID == "" {
+		t.Fatal("seed event failed")
+	}
+	v2EventMu.Lock()
+	v2EventQueues["node-defer"].events[0].ExpiresAt = time.Now().UTC().Add(-time.Second)
+	v2EventMu.Unlock()
+
+	ev, flushExpired := EnqueueV2EventDeferred("node-defer", v2.MethodAgentExec, v2.ExecParams{TaskID: "task-new"})
+	if ev.ID == "" {
+		t.Fatal("deferred enqueue failed")
+	}
+	if calls != 0 {
+		t.Fatalf("expired handler ran synchronously inside EnqueueV2EventDeferred: calls=%d", calls)
+	}
+	if flushExpired == nil {
+		t.Fatal("expected non-nil flushExpired callback")
+	}
+	flushExpired()
+	if calls != 1 || gotUUID != "node-defer" || gotTask != "task-old" {
+		t.Fatalf("after flushExpired: calls=%d uuid=%q task=%q", calls, gotUUID, gotTask)
+	}
+}
+
+func TestDispatchV2EventDeferredAndExecDeferredDelayExpiredCallback(t *testing.T) {
+	v2EventMu.Lock()
+	original := v2EventQueues
+	v2EventQueues = make(map[string]*v2EventQueue)
+	v2EventMu.Unlock()
+	t.Cleanup(func() {
+		v2EventMu.Lock()
+		v2EventQueues = original
+		v2EventMu.Unlock()
+		SetExpiredV2ExecHandler(nil)
+	})
+
+	var expired []string
+	SetExpiredV2ExecHandler(func(uuid, taskID string) {
+		expired = append(expired, uuid+"/"+taskID)
+	})
+
+	// 1. DispatchV2EventDeferred delays expired callback until flushed.
+	ev1 := EnqueueV2Event("node-defer-evt", v2.MethodAgentExec, v2.ExecParams{TaskID: "task-exp-1"})
+	if ev1.ID == "" {
+		t.Fatal("seed event 1 failed")
+	}
+	v2EventMu.Lock()
+	v2EventQueues["node-defer-evt"].events[0].ExpiresAt = time.Now().UTC().Add(-time.Second)
+	v2EventMu.Unlock()
+
+	ok, flush1 := DispatchV2EventDeferred("node-defer-evt", v2.MethodAgentMCPCancel, v2.MCPCancelParams{OperationID: "op-1", LeaseID: "ls-1"})
+	if !ok {
+		t.Fatal("DispatchV2EventDeferred returned false")
+	}
+	if len(expired) != 0 {
+		t.Fatalf("DispatchV2EventDeferred fired expired callback synchronously: %v", expired)
+	}
+	if flush1 == nil {
+		t.Fatal("expected non-nil flush callback from DispatchV2EventDeferred")
+	}
+	flush1()
+	if len(expired) != 1 || expired[0] != "node-defer-evt/task-exp-1" {
+		t.Fatalf("after flush1: expired=%v", expired)
+	}
+
+	// 2. DispatchV2ExecEventDeferred delays expired callback until flushed.
+	ev2 := EnqueueV2Event("node-defer-exec", v2.MethodAgentExec, v2.ExecParams{TaskID: "task-exp-2"})
+	if ev2.ID == "" {
+		t.Fatal("seed event 2 failed")
+	}
+	v2EventMu.Lock()
+	v2EventQueues["node-defer-exec"].events[0].ExpiresAt = time.Now().UTC().Add(-time.Second)
+	v2EventMu.Unlock()
+
+	queued, notified, flush2 := DispatchV2ExecEventDeferred("node-defer-exec", v2.ExecParams{TaskID: "task-new", Command: "true"})
+	if !queued || notified {
+		t.Fatalf("DispatchV2ExecEventDeferred queued=%v notified=%v, want true/false", queued, notified)
+	}
+	if len(expired) != 1 {
+		t.Fatalf("DispatchV2ExecEventDeferred fired expired callback synchronously: %v", expired)
+	}
+	if flush2 == nil {
+		t.Fatal("expected non-nil flush callback from DispatchV2ExecEventDeferred")
+	}
+	flush2()
+	if len(expired) != 2 || expired[1] != "node-defer-exec/task-exp-2" {
+		t.Fatalf("after flush2: expired=%v", expired)
+	}
+}
+
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

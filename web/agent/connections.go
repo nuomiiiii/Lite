@@ -187,6 +187,19 @@ func RecordReport(report v2.Report) {
 	insertAt := sort.Search(len(reports), func(i int) bool {
 		return reports[i].UpdatedAt.After(report.UpdatedAt)
 	})
+	const maxRecentReportsPerClient = 120
+	if len(reports) >= maxRecentReportsPerClient {
+		drop := len(reports) - maxRecentReportsPerClient + 1
+		copy(reports, reports[drop:])
+		reports = reports[:len(reports)-drop]
+		insertAt -= drop
+		if insertAt < 0 {
+			insertAt = 0
+		}
+		if insertAt > len(reports) {
+			insertAt = len(reports)
+		}
+	}
 	if len(reports) < cap(reports) {
 		reports = reports[:len(reports)+1]
 		copy(reports[insertAt+1:], reports[insertAt:len(reports)-1])

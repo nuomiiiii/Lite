@@ -100,7 +100,7 @@ func TestLoginLimitAppliesBeforeArgon2AndHasCapacityAndExpiry(t *testing.T) {
 
 	ResetLoginLimitsForTest()
 	for i := 0; i < loginLimitCapacity+32; i++ {
-		recordLoginFailure(fmt.Sprintf("198.51.100.%d", i%256)+fmt.Sprintf(":%d", i), "user-"+fmt.Sprintf("%d", i))
+		RecordLoginFailure(fmt.Sprintf("198.51.100.%d", i%256)+fmt.Sprintf(":%d", i), "user-"+fmt.Sprintf("%d", i))
 	}
 	if got := LoginLimitSizeForTest(); got > loginLimitCapacity {
 		t.Fatalf("login limit size = %d, want <= %d", got, loginLimitCapacity)
@@ -108,29 +108,50 @@ func TestLoginLimitAppliesBeforeArgon2AndHasCapacityAndExpiry(t *testing.T) {
 
 	ResetLoginLimitsForTest()
 	for i := 0; i < loginLimitMaxFailures; i++ {
-		recordLoginFailure(ip, username)
+		RecordLoginFailure(ip, username)
 	}
-	require.True(t, loginThrottled(ip, username))
+	require.True(t, LoginThrottled(ip, username))
 	ExpireLoginLimitsForTest(loginLimitWindow + time.Second)
-	require.False(t, loginThrottled(ip, username))
+	require.False(t, LoginThrottled(ip, username))
+}
+
+func TestLoginLimitThrottlesPerAccountAcrossRotatedIPs(t *testing.T) {
+	ResetLoginLimitsForTest()
+	t.Cleanup(ResetLoginLimitsForTest)
+
+	bucket := "sensitive-2fa:user-rotate-1"
+	for i := 0; i < loginLimitMaxFailures*loginLimitAccountMultiplier; i++ {
+		RecordLoginFailure(fmt.Sprintf("198.51.100.%d", i+1), bucket)
+	}
+	// A brand-new IP must still be throttled for this account.
+	require.True(t, LoginThrottled("203.0.113.250", bucket))
+
+	// Flooding unrelated usernames with 1 failure each must not evict the locked account.
+	for i := 0; i < loginLimitCapacity+64; i++ {
+		RecordLoginFailure("198.51.100.1", fmt.Sprintf("spam-user-%d", i))
+	}
+	require.True(t, LoginThrottled("203.0.113.251", bucket))
+
+	ClearLoginFailures("203.0.113.251", bucket)
+	require.False(t, LoginThrottled("203.0.113.251", bucket))
 }
 
 func TestLoginLimitDoesNotScanWholeTableOnEveryRequest(t *testing.T) {
 	ResetLoginLimitsForTest()
 	t.Cleanup(ResetLoginLimitsForTest)
 	for i := 0; i < 10; i++ {
-		recordLoginFailure(fmt.Sprintf("10.0.0.%d", i), "user")
+		RecordLoginFailure(fmt.Sprintf("10.0.0.%d", i), "user")
 	}
 	ExpireLoginLimitsForTest(loginLimitWindow + time.Second)
 	if got := LoginLimitSizeForTest(); got != 10 {
 		t.Fatalf("expired entries = %d, want 10", got)
 	}
-	require.False(t, loginThrottled("203.0.113.9", "other"))
+	require.False(t, LoginThrottled("203.0.113.9", "other"))
 	if got := LoginLimitSizeForTest(); got != 10 {
 		t.Fatalf("single check pruned the whole table: %d", got)
 	}
 	for i := 0; i < loginLimitPruneEveryOps; i++ {
-		_ = loginThrottled("203.0.113.8", "periodic")
+		_ = LoginThrottled("203.0.113.8", "periodic")
 	}
 	if got := LoginLimitSizeForTest(); got != 0 {
 		t.Fatalf("periodic prune size = %d, want 0", got)

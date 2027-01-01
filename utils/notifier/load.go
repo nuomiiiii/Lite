@@ -96,6 +96,15 @@ func (m *LoadNotificationService) endExecution(taskID uint) {
 
 func evaluateLoadNotificationTask(task models.LoadNotification, now time.Time, sendNotification bool) error {
 	windowStart := now.Add(-time.Duration(task.Interval) * time.Minute)
+	var clientsByUUID map[string]models.Client
+	if metricNeedsClientCapacity(task.Metric) && len(task.Clients) > 0 {
+		if allClients, err := clients.GetAllClientBasicInfo(); err == nil {
+			clientsByUUID = make(map[string]models.Client, len(allClients))
+			for _, item := range allClients {
+				clientsByUUID[item.UUID] = item
+			}
+		}
+	}
 	evaluations := make([]loadClientEvaluation, 0, len(task.Clients))
 	for _, clientUUID := range task.Clients {
 		records, err := getRecordsForClient(clientUUID, windowStart, now, task.Metric)
@@ -105,12 +114,17 @@ func evaluateLoadNotificationTask(task models.LoadNotification, now time.Time, s
 		}
 		var client *models.Client
 		if metricNeedsClientCapacity(task.Metric) {
-			loaded, err := clients.GetClientByUUID(clientUUID)
-			if err != nil {
-				logger.Errorf("notifier", "Failed to get client info for %s: %v", clientUUID, err)
-				continue
+			if cached, ok := clientsByUUID[clientUUID]; ok {
+				loaded := cached
+				client = &loaded
+			} else {
+				loaded, err := clients.GetClientByUUID(clientUUID)
+				if err != nil {
+					logger.Errorf("notifier", "Failed to get client info for %s: %v", clientUUID, err)
+					continue
+				}
+				client = &loaded
 			}
-			client = &loaded
 		}
 		active, latestValue, matchedSamples := evaluateMetricThreshold(records, task, client)
 		evaluations = append(evaluations, loadClientEvaluation{
@@ -128,7 +142,7 @@ func evaluateLoadNotificationTask(task models.LoadNotification, now time.Time, s
 	if !sendNotification {
 		return nil
 	}
-	recoveryClients, err := pendingLoadRecoveryClientsWithDB(dbcore.GetDBInstance(), task.Id)
+	recoveryClients, err := pendingLoadRecoveryClientsWithDB(dbcore.GetReadDBInstance(), task.Id)
 	if err != nil {
 		return fmt.Errorf("list pending load recoveries %d: %w", task.Id, err)
 	}
@@ -155,54 +169,145 @@ type loadClientEvaluation struct {
 }
 
 func persistLoadClientEvaluations(task models.LoadNotification, evaluations []loadClientEvaluation, now time.Time) ([]string, bool, error) {
-	return persistLoadClientEvaluationsWithDB(dbcore.GetDBInstance(), task, evaluations, now)
+	return persistLoadClientEvaluationsWithPools(dbcore.GetReadDBInstance(), dbcore.GetDBInstance(), task, evaluations, now)
 }
 
 func persistLoadClientEvaluationsWithDB(db *gorm.DB, task models.LoadNotification, evaluations []loadClientEvaluation, now time.Time) ([]string, bool, error) {
-	notifyClients := make([]string, 0, len(evaluations))
-	current := false
-	err := db.Transaction(func(tx *gorm.DB) error {
-		var stored models.LoadNotification
-		if err := tx.Where("id = ?", task.Id).First(&stored).Error; err != nil {
-			if err == gorm.ErrRecordNotFound {
-				return nil
-			}
-			return err
+	return persistLoadClientEvaluationsWithPools(db, db, task, evaluations, now)
+}
+
+// loadEvaluationNeedsPersist reports whether persisting a client's evaluation
+// changes any state observed by alert listing, recovery, cooldown, or silence.
+// Healthy, inactive clients whose stored row is absent or already clean skip
+// disk writes completely to avoid unnecessary per-minute SQLite WAL churn.
+func loadEvaluationNeedsPersist(hasPrevious bool, previous models.LoadNotificationState, fingerprint string, evaluation loadClientEvaluation) bool {
+	if evaluation.active {
+		return true
+	}
+	if !hasPrevious {
+		return false
+	}
+	if previous.RuleFingerprint != fingerprint || previous.AlertActive || previous.ActiveSince != nil {
+		return true
+	}
+	// A pending recovery already carries AlertActive=false, RecoveryPending=true,
+	// and LastNotified; rewriting it on repeated provider outages only churns SQLite.
+	if previous.RecoveryPending {
+		return false
+	}
+	return previous.LastNotified != nil
+}
+
+func loadRuleMatchesSnapshot(stored, task models.LoadNotification) bool {
+	return stored.Name == task.Name &&
+		stored.DefaultOn == task.DefaultOn &&
+		reflect.DeepEqual(stored.Clients, task.Clients) &&
+		stored.Metric == task.Metric &&
+		stored.Threshold == task.Threshold &&
+		stored.Ratio == task.Ratio &&
+		stored.Interval == task.Interval
+}
+
+type loadEvaluationSnapshot struct {
+	stored        models.LoadNotification
+	assigned      map[string]struct{}
+	byClient      map[string]models.LoadNotificationState
+	fingerprint   string
+	hasUnassigned bool
+	matched       bool
+}
+
+func inspectLoadEvaluationSnapshot(db *gorm.DB, task models.LoadNotification) (loadEvaluationSnapshot, error) {
+	var stored models.LoadNotification
+	if err := db.Where("id = ?", task.Id).First(&stored).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return loadEvaluationSnapshot{}, nil
 		}
-		if stored.Name != task.Name || stored.DefaultOn != task.DefaultOn ||
-			!reflect.DeepEqual(stored.Clients, task.Clients) ||
-			stored.Metric != task.Metric || stored.Threshold != task.Threshold ||
-			stored.Ratio != task.Ratio || stored.Interval != task.Interval {
-			return nil
+		return loadEvaluationSnapshot{}, err
+	}
+	if !loadRuleMatchesSnapshot(stored, task) {
+		return loadEvaluationSnapshot{}, nil
+	}
+	assigned := make(map[string]struct{}, len(stored.Clients))
+	for _, client := range stored.Clients {
+		assigned[client] = struct{}{}
+	}
+	var existing []models.LoadNotificationState
+	if err := db.Where("notification_id = ?", task.Id).Find(&existing).Error; err != nil {
+		return loadEvaluationSnapshot{}, err
+	}
+	byClient := make(map[string]models.LoadNotificationState, len(existing))
+	hasUnassigned := false
+	for _, state := range existing {
+		byClient[state.Client] = state
+		if _, ok := assigned[state.Client]; !ok {
+			hasUnassigned = true
 		}
-		current = true
-		assigned := make(map[string]struct{}, len(stored.Clients))
-		for _, client := range stored.Clients {
-			assigned[client] = struct{}{}
-		}
-		if err := deleteUnassignedEvaluationStates(tx, task.Id, stored.Clients); err != nil {
-			return err
-		}
-		var existing []models.LoadNotificationState
-		if err := tx.Where("notification_id = ?", task.Id).Find(&existing).Error; err != nil {
-			return err
-		}
-		byClient := make(map[string]models.LoadNotificationState, len(existing))
-		for _, state := range existing {
-			byClient[state.Client] = state
-		}
+	}
+	return loadEvaluationSnapshot{
+		stored:        stored,
+		assigned:      assigned,
+		byClient:      byClient,
+		fingerprint:   models.LoadNotificationRuleFingerprint(stored),
+		hasUnassigned: hasUnassigned,
+		matched:       true,
+	}, nil
+}
+
+func persistLoadClientEvaluationsWithPools(readDB, writeDB *gorm.DB, task models.LoadNotification, evaluations []loadClientEvaluation, now time.Time) ([]string, bool, error) {
+	if readDB == nil {
+		readDB = writeDB
+	}
+	// Fast read-only preflight: when all clients are healthy and no cleanup or
+	// state transition is needed, skip opening a SQLite write transaction.
+	pre, err := inspectLoadEvaluationSnapshot(readDB, task)
+	if err != nil || !pre.matched {
+		return nil, false, err
+	}
+	needsWrite := pre.hasUnassigned
+	if !needsWrite {
 		for _, evaluation := range evaluations {
-			if _, ok := assigned[evaluation.client]; !ok {
+			if _, ok := pre.assigned[evaluation.client]; !ok {
 				continue
 			}
-			previous := byClient[evaluation.client]
-			fingerprint := models.LoadNotificationRuleFingerprint(stored)
-			if previous.RuleFingerprint != fingerprint {
+			previous, hasPrevious := pre.byClient[evaluation.client]
+			if loadEvaluationNeedsPersist(hasPrevious, previous, pre.fingerprint, evaluation) {
+				needsWrite = true
+				break
+			}
+		}
+	}
+	if !needsWrite {
+		return []string{}, true, nil
+	}
+
+	notifyClients := make([]string, 0, len(evaluations))
+	current := false
+	err = writeDB.Transaction(func(tx *gorm.DB) error {
+		snap, err := inspectLoadEvaluationSnapshot(tx, task)
+		if err != nil || !snap.matched {
+			return err
+		}
+		current = true
+		if snap.hasUnassigned {
+			if err := deleteUnassignedEvaluationStates(tx, task.Id, snap.stored.Clients); err != nil {
+				return err
+			}
+		}
+		for _, evaluation := range evaluations {
+			if _, ok := snap.assigned[evaluation.client]; !ok {
+				continue
+			}
+			previous, hasPrevious := snap.byClient[evaluation.client]
+			if !loadEvaluationNeedsPersist(hasPrevious, previous, snap.fingerprint, evaluation) {
+				continue
+			}
+			if previous.RuleFingerprint != snap.fingerprint {
 				previous = models.LoadNotificationState{}
 			}
 			state := models.LoadNotificationState{
 				NotificationID: task.Id, Client: evaluation.client,
-				RuleFingerprint: fingerprint,
+				RuleFingerprint: snap.fingerprint,
 				AlertActive:     evaluation.active, LastEvaluatedAt: now.UTC(),
 				LatestValue: evaluation.latestValue, MatchedSamples: evaluation.matchedSamples,
 				TotalSamples: evaluation.totalSamples, LastNotified: previous.LastNotified,
@@ -232,7 +337,7 @@ func persistLoadClientEvaluationsWithDB(db *gorm.DB, task models.LoadNotificatio
 			}).Create(&state).Error; err != nil {
 				return err
 			}
-			if evaluation.active && !loadAlertStateSilenced(state, now) && !shouldSkipLoadClientNotification(previous.LastNotified, stored.Interval, now) {
+			if evaluation.active && !loadAlertStateSilenced(state, now) && !shouldSkipLoadClientNotification(previous.LastNotified, snap.stored.Interval, now) {
 				notifyClients = append(notifyClients, evaluation.client)
 			}
 		}

@@ -46,6 +46,9 @@ type mainlandProbeClassification struct {
 
 func inferReturnRouteTargetReached(task models.ReturnRouteTask, result v2.RouteResultParams) (string, bool) {
 	resolved := strings.TrimSpace(result.ResolvedTargetIP)
+	if len(resolved) > 64 || net.ParseIP(resolved) == nil {
+		resolved = ""
+	}
 	if resolved == "" {
 		if ip := net.ParseIP(strings.Trim(strings.TrimSpace(task.Target), "[]")); ip != nil {
 			if (task.IPVersion == 4 && ip.To4() != nil) || (task.IPVersion == 6 && ip.To4() == nil) {
@@ -64,7 +67,11 @@ func inferReturnRouteTargetReached(task models.ReturnRouteTask, result v2.RouteR
 		if hop.Timeout {
 			continue
 		}
-		if ip := net.ParseIP(strings.TrimSpace(hop.IP)); ip != nil && ip.Equal(dest) {
+		ipStr := strings.TrimSpace(hop.IP)
+		if len(ipStr) > 64 {
+			continue
+		}
+		if ip := net.ParseIP(ipStr); ip != nil && ip.Equal(dest) {
 			return resolved, true
 		}
 	}
@@ -74,12 +81,14 @@ func inferReturnRouteTargetReached(task models.ReturnRouteTask, result v2.RouteR
 func buildMainlandPathHops(hops []v2.RouteHop, asns map[string]int) []mainlandPathHop {
 	path := make([]mainlandPathHop, 0, len(hops))
 	for _, hop := range hops {
-		item := mainlandPathHop{TTL: hop.TTL, Timeout: hop.Timeout || strings.TrimSpace(hop.IP) == ""}
+		ipStr := strings.TrimSpace(hop.IP)
+		invalid := hop.Timeout || ipStr == "" || len(ipStr) > 64 || net.ParseIP(ipStr) == nil
+		item := mainlandPathHop{TTL: hop.TTL, Timeout: invalid}
 		if item.Timeout {
 			path = append(path, item)
 			continue
 		}
-		item.IP = strings.TrimSpace(hop.IP)
+		item.IP = ipStr
 		item.ASN = asns[item.IP]
 		item.Prefix = mainlandIPPrefix(item.IP)
 		item.Public = isPublicReturnRouteIP(item.IP)

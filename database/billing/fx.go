@@ -126,12 +126,18 @@ func RefreshFX(ctx context.Context, db *gorm.DB, httpClient *http.Client, endpoi
 		RatesJSON:    string(encoded),
 		FetchedAt:    now,
 	}
-	if err := db.Create(&snapshot).Error; err != nil {
-		return nil, fmt.Errorf("save reference rates: %w", err)
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&snapshot).Error; err != nil {
+			return fmt.Errorf("save reference rates: %w", err)
+		}
+		if _, err := backfillPriceVersionFXInTx(tx); err != nil {
+			return fmt.Errorf("backfill billing FX after refresh: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
-	if err := BackfillPriceVersionFX(db); err != nil {
-		return &snapshot, fmt.Errorf("backfill billing FX after refresh: %w", err)
-	}
+	InvalidateCache()
 	return &snapshot, nil
 }
 
@@ -153,7 +159,8 @@ func ApplyUpgradeFX(ctx context.Context, db *gorm.DB, httpClient *http.Client, e
 
 func shouldFetchUpgradeFX(db *gorm.DB) (bool, error) {
 	var versions []models.BillingPriceVersion
-	if err := db.Where("fx_snapshot_id IS NULL AND price_micros > 0 AND currency_valid = ?", true).
+	// Literal currency_valid = 1 matches partial index idx_billing_price_versions_unbackfilled_fx.
+	if err := db.Where("fx_snapshot_id IS NULL AND price_micros > 0 AND currency_valid = 1").
 		Find(&versions).Error; err != nil {
 		return false, fmt.Errorf("list billing versions missing FX snapshots: %w", err)
 	}

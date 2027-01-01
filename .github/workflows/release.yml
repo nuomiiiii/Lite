@@ -23,9 +23,7 @@ on:
         type: string
 
 permissions:
-  actions: write
-  contents: write
-  packages: write
+  contents: read
 
 env:
   REGISTRY: ghcr.io
@@ -53,7 +51,9 @@ jobs:
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version: $VERSION" >&2; exit 1; }
           [[ "$VERSION_HASH" =~ ^[A-Za-z0-9]{7}$ ]] || { echo "Invalid version identifier: $VERSION_HASH" >&2; exit 1; }
           [ -n "$WEB_REF" ] || { echo "Lite-web ref cannot be empty." >&2; exit 1; }
+          [[ "$WEB_REF" != -* && "$WEB_REF" != *".."* && "$WEB_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "Invalid Lite-web ref: $WEB_REF" >&2; exit 1; }
           THEME_REF="${THEME_REF:-main}"
+          [[ "$THEME_REF" != -* && "$THEME_REF" != *".."* && "$THEME_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "Invalid Lite-theme ref: $THEME_REF" >&2; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "version_hash=$VERSION_HASH" >> "$GITHUB_OUTPUT"
           echo "web_ref=$WEB_REF" >> "$GITHUB_OUTPUT"
@@ -77,6 +77,8 @@ jobs:
   build-and-attach-binaries:
     needs: [prepare, build-frontend]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     strategy:
       matrix:
         include:
@@ -149,8 +151,12 @@ jobs:
         run: |
           set -euo pipefail
           BINARY_NAME="Lite-${GOOS}-${GOARCH}${{ matrix.binary_extension }}"
-          go build -trimpath \
-            -ldflags="-s -w -X github.com/nuomiiiii/lite/utils.CurrentVersion=${VERSION} -X github.com/nuomiiiii/lite/utils.VersionHash=${VERSION_HASH}" \
+          EXTRA_LDFLAGS=""
+          if [ "${GOOS}" = "linux" ]; then
+            EXTRA_LDFLAGS="-extldflags=-Wl,--strip-all"
+          fi
+          go build -trimpath -tags="nomsgpack" \
+            -ldflags="-s -w ${EXTRA_LDFLAGS} -X github.com/nuomiiiii/lite/utils.CurrentVersion=${VERSION} -X github.com/nuomiiiii/lite/utils.VersionHash=${VERSION_HASH}" \
             -o "$BINARY_NAME"
 
       - name: Upload binary as artifact
@@ -179,7 +185,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Use lowercase GHCR image name
-        run: echo "IMAGE_NAME=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+        run: echo "IMAGE_NAME=${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
       - name: Download Docker binaries
         uses: actions/download-artifact@v4
@@ -303,6 +309,9 @@ jobs:
   update-release-notes:
     needs: [prepare, build-and-push-docker, publish-update-manifest]
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
     steps:
       - name: Generate release notes
         env:

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mattn/go-sqlite3"
 	"github.com/nuomiiiii/lite/cmd/flags"
 	"github.com/nuomiiiii/lite/database/billing"
 	"github.com/nuomiiiii/lite/database/models"
@@ -27,6 +28,11 @@ import (
 
 // zipDirectoryExcluding 将 srcDir 打包为 dstZip，exclude 是绝对路径集合需要排除。
 // 实例密钥只以 zip 根目录 lite-instance.key 出现一次，内容来自当前实例密钥路径。
+func isTransientDataSubdir(rel string) bool {
+	top := strings.SplitN(filepath.ToSlash(rel), "/", 2)[0]
+	return top == ".uploading" || top == ".mcp_transfers"
+}
+
 func zipDirectoryExcluding(srcDir, dstZip string, exclude map[string]struct{}) error {
 	return zipDirectoryWithFiles(srcDir, dstZip, exclude, nil)
 }
@@ -95,6 +101,9 @@ func zipDirectoryWithFiles(srcDir, dstZip string, exclude map[string]struct{}, e
 		}
 		if rel == "." {
 			return nil
+		}
+		if info.IsDir() && isTransientDataSubdir(rel) {
+			return filepath.SkipDir
 		}
 		zipName := filepath.ToSlash(rel)
 		if _, replaced := extraFiles[zipName]; replaced {
@@ -273,14 +282,10 @@ type stagedRestore struct {
 }
 
 const (
-	restorePendingMarkerName         = ".lite-restore-pending.json"
-	restoreCommittedMarkerName       = ".lite-restore-committed"
-	legacyRestorePendingMarkerName   = ".komari-restore-pending.json"
-	legacyRestoreCommittedMarkerName = ".komari-restore-committed"
-	restoreStagePrefix               = ".lite-restore-"
-	restorePreviousPrefix            = ".lite-restore-old-"
-	legacyRestoreStagePrefix         = ".komari-restore-"
-	legacyRestorePreviousPrefix      = ".komari-restore-old-"
+	restorePendingMarkerName   = ".lite-restore-pending.json"
+	restoreCommittedMarkerName = ".lite-restore-committed"
+	restoreStagePrefix         = ".lite-restore-"
+	restorePreviousPrefix      = ".lite-restore-old-"
 )
 
 type restoreJournal struct {
@@ -348,12 +353,12 @@ func readRestoreJournal(path, dataDir string) (restoreJournal, string, string, e
 		return journal, "", "", fmt.Errorf("restore journal data directory %q does not match %q", journal.DataDir, filepath.Base(dataDir))
 	}
 	parent := filepath.Dir(dataDir)
-	previousDir, err := resolveRestoreJournalPath(parent, journal.PreviousDir, restorePreviousPrefix, legacyRestorePreviousPrefix)
+	previousDir, err := resolveRestoreJournalPath(parent, journal.PreviousDir, restorePreviousPrefix)
 	if err != nil {
 		return journal, "", "", err
 	}
-	stageDir, err := resolveRestoreJournalPath(parent, journal.StageDir, restoreStagePrefix, legacyRestoreStagePrefix)
-	if err != nil || strings.HasPrefix(journal.StageDir, restorePreviousPrefix) || strings.HasPrefix(journal.StageDir, legacyRestorePreviousPrefix) {
+	stageDir, err := resolveRestoreJournalPath(parent, journal.StageDir, restoreStagePrefix)
+	if err != nil || strings.HasPrefix(journal.StageDir, restorePreviousPrefix) {
 		if err == nil {
 			err = fmt.Errorf("invalid restore stage path %q", journal.StageDir)
 		}
@@ -383,30 +388,60 @@ func retireInterruptedRestoreArchive(dataDir string) {
 	}
 }
 
+var publishExternalInstanceKeyFn = publishExternalInstanceKey
+
+// rollbackRestoredDirectory replaces dataDir (which may be non-empty, empty, or
+// absent after a failed or interrupted publish) with previousDir. Any existing
+// contents in dataDir are relocated aside first so relocateDirectory cannot
+// merge previousDir over stale restored files, and removed once previousDir is
+// safely back in place.
+func rollbackRestoredDirectory(dataDir, previousDir, failedPrefix string) error {
+	if failedPrefix == "" {
+		failedPrefix = ".lite-restore-failed-*"
+	}
+	failedDir, err := os.MkdirTemp(filepath.Dir(dataDir), failedPrefix)
+	if err != nil {
+		return fmt.Errorf("reserve failed restore path: %w", err)
+	}
+	if err := os.RemoveAll(failedDir); err != nil {
+		return fmt.Errorf("prepare failed restore path: %w", err)
+	}
+	activeMoved := false
+	if _, err := os.Stat(dataDir); err == nil {
+		if err := relocateDirectory(dataDir, failedDir); err != nil {
+			return fmt.Errorf("move failed restored data aside: %w", err)
+		}
+		activeMoved = true
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspect failed restored data: %w", err)
+	}
+	if err := relocateDirectory(previousDir, dataDir); err != nil {
+		if activeMoved {
+			_ = relocateDirectory(failedDir, dataDir)
+		}
+		return fmt.Errorf("restore previous data directory: %w", err)
+	}
+	if activeMoved {
+		if err := os.RemoveAll(failedDir); err != nil {
+			logger.Errorf("dbcore", "[restore] previous data restored but failed directory %s could not be removed: %v", failedDir, err)
+		}
+	}
+	return nil
+}
+
 func recoverInterruptedRestore(dataDir string) error {
 	absDataDir, pendingMarker, committedMarker, err := restoreMarkerPaths(dataDir)
 	if err != nil {
 		return err
 	}
-	legacyPending := filepath.Join(filepath.Dir(absDataDir), legacyRestorePendingMarkerName)
-	legacyCommitted := filepath.Join(filepath.Dir(absDataDir), legacyRestoreCommittedMarkerName)
 	if _, err := os.Stat(pendingMarker); err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("inspect interrupted restore marker: %w", err)
-		}
-		if _, err := os.Stat(legacyPending); err == nil {
-			pendingMarker = legacyPending
-			committedMarker = legacyCommitted
-		} else if os.IsNotExist(err) {
-			for _, marker := range []string{committedMarker, legacyCommitted} {
-				if removeErr := os.Remove(marker); removeErr != nil && !os.IsNotExist(removeErr) {
-					return fmt.Errorf("remove completed restore marker: %w", removeErr)
-				}
+		if os.IsNotExist(err) {
+			if removeErr := os.Remove(committedMarker); removeErr != nil && !os.IsNotExist(removeErr) {
+				return fmt.Errorf("remove completed restore marker: %w", removeErr)
 			}
 			return nil
-		} else {
-			return fmt.Errorf("inspect interrupted restore marker: %w", err)
 		}
+		return fmt.Errorf("inspect interrupted restore marker: %w", err)
 	}
 
 	journal, previousDir, stageDir, err := readRestoreJournal(pendingMarker, absDataDir)
@@ -451,26 +486,7 @@ func recoverInterruptedRestore(dataDir string) error {
 		return nil
 	}
 
-	failedDir, err := os.MkdirTemp(filepath.Dir(absDataDir), ".lite-restore-interrupted-*")
-	if err != nil {
-		return fmt.Errorf("reserve interrupted restore path: %w", err)
-	}
-	if err := os.RemoveAll(failedDir); err != nil {
-		return fmt.Errorf("prepare interrupted restore path: %w", err)
-	}
-	activeMoved := false
-	if _, err := os.Stat(absDataDir); err == nil {
-		if err := relocateDirectory(absDataDir, failedDir); err != nil {
-			return fmt.Errorf("move interrupted restored data aside: %w", err)
-		}
-		activeMoved = true
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("inspect interrupted restored data: %w", err)
-	}
-	if err := relocateDirectory(previousDir, absDataDir); err != nil {
-		if activeMoved {
-			_ = relocateDirectory(failedDir, absDataDir)
-		}
+	if err := rollbackRestoredDirectory(absDataDir, previousDir, ".lite-restore-interrupted-*"); err != nil {
 		return fmt.Errorf("recover previous data after interrupted restore: %w", err)
 	}
 	if previousKeyPath != "" {
@@ -481,11 +497,6 @@ func recoverInterruptedRestore(dataDir string) error {
 	}
 	instancekey.Reload()
 	retireInterruptedRestoreArchive(absDataDir)
-	if activeMoved {
-		if err := os.RemoveAll(failedDir); err != nil {
-			logger.Errorf("dbcore", "[restore] previous data recovered but interrupted data could not be removed: %v", err)
-		}
-	}
 	if err := os.RemoveAll(stageDir); err != nil {
 		logger.Errorf("dbcore", "[restore] previous data recovered but staging directory could not be removed: %v", err)
 	}
@@ -530,19 +541,8 @@ func (r *stagedRestore) Rollback() error {
 	if r.finished {
 		return nil
 	}
-	failedDir, err := os.MkdirTemp(filepath.Dir(r.dataDir), ".lite-restore-failed-*")
-	if err != nil {
-		return fmt.Errorf("reserve failed restore path: %w", err)
-	}
-	if err := os.RemoveAll(failedDir); err != nil {
-		return fmt.Errorf("prepare failed restore path: %w", err)
-	}
-	if err := relocateDirectory(r.dataDir, failedDir); err != nil {
-		return fmt.Errorf("move failed restored data aside: %w", err)
-	}
-	if err := relocateDirectory(r.previousDir, r.dataDir); err != nil {
-		_ = relocateDirectory(failedDir, r.dataDir)
-		return fmt.Errorf("restore previous data directory: %w", err)
+	if err := rollbackRestoredDirectory(r.dataDir, r.previousDir, ".lite-restore-failed-*"); err != nil {
+		return err
 	}
 	if r.previousKeyPath != "" {
 		if err := restoreExternalInstanceKey(r.previousKeyPath); err != nil {
@@ -555,13 +555,41 @@ func (r *stagedRestore) Rollback() error {
 	if err := os.Rename(filepath.Join(r.dataDir, "backup.zip"), failedArchive); err != nil && !os.IsNotExist(err) {
 		logger.Errorf("dbcore", "[restore] previous data restored but failed package could not be renamed: %v", err)
 	}
-	if err := os.RemoveAll(failedDir); err != nil {
-		logger.Errorf("dbcore", "[restore] previous data restored but failed staging directory could not be removed: %v", err)
-	}
 	removeRestoreMarkers(r.pendingMarker, r.committedMarker)
 	r.finished = true
 	logger.Infof("dbcore", "[restore] startup validation failed; previous data restored")
 	return nil
+}
+
+func resolveStagedMainDatabase(stageDir string) (string, error) {
+	targetBase := filepath.Base(resolveDatabaseFile())
+	if targetBase == "" || targetBase == "." {
+		targetBase = "lite.db"
+	}
+	target := filepath.Join(stageDir, targetBase)
+	if _, err := os.Stat(target); err == nil {
+		return target, nil
+	}
+	if !strings.EqualFold(targetBase, "lite.db") {
+		defaultDB := filepath.Join(stageDir, "lite.db")
+		if _, err := os.Stat(defaultDB); err == nil {
+			for _, suffix := range []string{"", "-wal", "-shm"} {
+				src := defaultDB + suffix
+				dst := target + suffix
+				if _, err := os.Stat(src); err != nil {
+					if os.IsNotExist(err) {
+						continue
+					}
+					return "", err
+				}
+				if err := os.Rename(src, dst); err != nil {
+					return "", fmt.Errorf("rename %s to %s: %w", src, dst, err)
+				}
+			}
+			return target, nil
+		}
+	}
+	return target, nil
 }
 
 func restoreStagedBackup(dataDir string) (*stagedRestore, error) {
@@ -593,9 +621,9 @@ func restoreStagedBackup(dataDir string) (*stagedRestore, error) {
 	if err := unzipToDir(backupZipPath, stageDir); err != nil {
 		return nil, fmt.Errorf("extract backup into staging directory: %w", err)
 	}
-	mainDB, err := alignStagedMainDatabase(stageDir)
+	mainDB, err := resolveStagedMainDatabase(stageDir)
 	if err != nil {
-		return nil, fmt.Errorf("adopt restored Komari database: %w", err)
+		return nil, fmt.Errorf("resolve restored database: %w", err)
 	}
 	if err := validateRestoredSQLite(mainDB, filepath.Base(mainDB)); err != nil {
 		return nil, err
@@ -615,7 +643,6 @@ func restoreStagedBackup(dataDir string) (*stagedRestore, error) {
 		return nil, fmt.Errorf("inspect restored metrics.db: %w", err)
 	}
 	_ = os.Remove(filepath.Join(stageDir, "lite-backup-markup"))
-	_ = os.Remove(filepath.Join(stageDir, "komari-backup-markup"))
 	if err := os.MkdirAll(filepath.Join(stageDir, "theme"), 0o755); err != nil {
 		return nil, fmt.Errorf("prepare restored theme directory: %w", err)
 	}
@@ -668,7 +695,7 @@ func restoreStagedBackup(dataDir string) (*stagedRestore, error) {
 		return nil, fmt.Errorf("move current data aside: %w", err)
 	}
 	if err := relocateDirectory(stageDir, dataDir); err != nil {
-		rollbackErr := relocateDirectory(oldDir, dataDir)
+		rollbackErr := rollbackRestoredDirectory(dataDir, oldDir, ".lite-restore-failed-*")
 		if rollbackErr != nil {
 			return nil, fmt.Errorf("publish restored data: %v; restore previous data: %w", err, rollbackErr)
 		}
@@ -676,8 +703,8 @@ func restoreStagedBackup(dataDir string) (*stagedRestore, error) {
 		_ = os.Remove(previousKeyPath)
 		return nil, fmt.Errorf("publish restored data: %w", err)
 	}
-	if err := publishExternalInstanceKey(dataDir, encodedKey, previousKeyPath); err != nil {
-		rollbackErr := relocateDirectory(oldDir, dataDir)
+	if err := publishExternalInstanceKeyFn(dataDir, encodedKey, previousKeyPath); err != nil {
+		rollbackErr := rollbackRestoredDirectory(dataDir, oldDir, ".lite-restore-failed-*")
 		if rollbackErr != nil {
 			return nil, fmt.Errorf("publish restored instance key: %v; restore previous data: %w", err, rollbackErr)
 		}
@@ -701,18 +728,18 @@ func restoreStagedBackup(dataDir string) (*stagedRestore, error) {
 }
 
 var (
-	instance      *gorm.DB
-	readInstance  *gorm.DB
-	readPoolMu    sync.RWMutex
-	readLogConfig *gorm.Config
-	once          sync.Once
-	initErr       error
+	instance       *gorm.DB
+	readInstance   *gorm.DB
+	readPoolMu     sync.RWMutex
+	readPoolClosed bool
+	readLogConfig  *gorm.Config
+	once           sync.Once
+	initErr        error
 	pendingRestore *stagedRestore
 )
 
-// SystemVersionKey 是记录“上次启动所用版本标识”的配置键（存于 configs 表）。
-// 取代旧的 ./data/.komari-version 文件：版本标识随配置库一起备份/恢复，
-// 也避免额外的裸文件依赖。
+// SystemVersionKey 是记录“上次启动所用版本标识”的配置键（存于 configs 表），
+// 随配置库一起备份/恢复，避免额外的裸文件依赖。
 const SystemVersionKey = "system_version"
 
 // versionID 是当前构建的版本标识，由 SetVersionID 在 Initialize 前注入。
@@ -722,26 +749,6 @@ var versionID string
 // 用于区分“全新安装”与“从旧版升级（无版本标记）”。在 doInitialize 打开数据库
 // 之前采集。
 var dbFileExistedAtStartup bool
-
-// preserveLegacyHTTPSListen keeps the previous HTTPS listen address when
-// upgrading an existing Komari / Komari Lite data directory. Missing keys are
-// filled with :35938 instead of Lite's new-install default :36888.
-func preserveLegacyHTTPSListen() error {
-	if instance == nil {
-		return nil
-	}
-	if !KeepLegacyHTTPListen(filepath.Dir(resolveDatabaseFile())) {
-		return nil
-	}
-	var count int64
-	if err := instance.Model(&config.ConfigItem{}).Where("key = ?", config.HTTPSListenKey).Count(&count).Error; err != nil {
-		return err
-	}
-	if count > 0 {
-		return nil
-	}
-	return config.Set(config.HTTPSListenKey, ":35938")
-}
 
 // SetVersionID 设置当前构建的版本标识（通常为 CurrentVersion+"-"+VersionHash），
 // 用于版本升级检测与自动备份。应在 Initialize() 之前调用；为空则跳过升级备份。
@@ -886,20 +893,52 @@ func buildSQLiteDSN(databaseFile string) string {
 }
 
 func buildSQLiteReadDSN(databaseFile string) (string, bool) {
+	return buildSQLiteReadDSNWithPoolConfig(databaseFile, readDatabasePoolConfig())
+}
+
+func stripSQLiteDSNParam(dsn, key string) string {
+	base, query, ok := strings.Cut(dsn, "?")
+	if !ok {
+		return dsn
+	}
+	parts := strings.Split(query, "&")
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		name, _, _ := strings.Cut(part, "=")
+		if strings.EqualFold(name, key) {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	if len(kept) == 0 {
+		return base
+	}
+	return base + "?" + strings.Join(kept, "&")
+}
+
+func buildSQLiteReadDSNWithPoolConfig(databaseFile string, poolCfg sqliteReadPoolConfig) (string, bool) {
 	if databaseFile == "" {
 		databaseFile = "./data/lite.db"
 	}
-	if databaseFile == ":memory:" || strings.Contains(databaseFile, "mode=memory") {
+	if databaseFile == ":memory:" || strings.Contains(strings.ToLower(databaseFile), "mode=memory") {
 		return "", false
 	}
 
-	params := "mode=ro&_busy_timeout=5000&_query_only=1"
+	params := fmt.Sprintf("mode=ro&_busy_timeout=5000&_query_only=1&_cache_size=-%d", poolCfg.CacheSizeKB)
+	if strings.HasPrefix(databaseFile, "file:") {
+		cleaned := stripSQLiteDSNParam(databaseFile, "mode")
+		separator := "?"
+		if strings.Contains(cleaned, "?") {
+			separator = "&"
+		}
+		return cleaned + separator + params, true
+	}
 	separator := "?"
 	if strings.Contains(databaseFile, "?") {
 		separator = "&"
-	}
-	if strings.HasPrefix(databaseFile, "file:") {
-		return databaseFile + separator + params, true
 	}
 	return "file:" + filepath.ToSlash(databaseFile) + separator + params, true
 }
@@ -940,11 +979,89 @@ func GetReadDBInstance() *gorm.DB {
 	return instance
 }
 
+const (
+	sqliteWriteDriverName = "sqlite3_lite_rw"
+	sqliteReadDriverName  = "sqlite3_lite_ro"
+)
+
+var (
+	registerSQLiteWriteDriverOnce sync.Once
+	registerSQLiteReadDriverOnce  sync.Once
+)
+
+func ensureSQLiteWriteDriver() {
+	registerSQLiteWriteDriverOnce.Do(func() {
+		cacheKB := mainDatabaseCacheSizeKB()
+		pragmas := []string{
+			"PRAGMA busy_timeout = 5000;",
+			"PRAGMA synchronous = NORMAL;",
+			"PRAGMA wal_autocheckpoint = 512;",
+			"PRAGMA journal_size_limit = 4194304;",
+			fmt.Sprintf("PRAGMA cache_size = -%d;", cacheKB),
+			"PRAGMA temp_store = MEMORY;",
+		}
+		sql.Register(sqliteWriteDriverName, &sqlite3.SQLiteDriver{
+			ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+				for _, stmt := range pragmas {
+					if _, err := conn.Exec(stmt, nil); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		})
+	})
+}
+
+func ensureSQLiteReadDriver() {
+	registerSQLiteReadDriverOnce.Do(func() {
+		sql.Register(sqliteReadDriverName, &sqlite3.SQLiteDriver{
+			ConnectHook: func(conn *sqlite3.SQLiteConn) error {
+				_, err := conn.Exec("PRAGMA temp_store = MEMORY;", nil)
+				return err
+			},
+		})
+	})
+}
+
+func drainAndCloseSQLiteReadPool(old *gorm.DB) {
+	if old == nil {
+		return
+	}
+	sqlOld, err := old.DB()
+	if err != nil {
+		return
+	}
+	// Immediately drop idle connections and give in-flight reads up to 2s to
+	// finish before closing the pool so concurrent callers do not see spurious
+	// "sql: database is closed" errors.
+	sqlOld.SetMaxIdleConns(0)
+	for i := 0; i < 200 && sqlOld.Stats().InUse > 0; i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = sqlOld.Close()
+}
+
+func initSQLiteReadPool(logConfig *gorm.Config) {
+	readPoolMu.Lock()
+	readPoolClosed = false
+	readLogConfig = logConfig
+	readPoolMu.Unlock()
+	openSQLiteReadPool(logConfig)
+}
+
 func openSQLiteReadPool(logConfig *gorm.Config) {
 	if !flags.IsSQLite() {
 		return
 	}
-	readDSN, ok := buildSQLiteReadDSN(flags.DatabaseFile)
+	readPoolMu.RLock()
+	closed := readPoolClosed
+	readPoolMu.RUnlock()
+	if closed {
+		return
+	}
+	poolCfg := readDatabasePoolConfig()
+	readDSN, ok := buildSQLiteReadDSNWithPoolConfig(flags.DatabaseFile, poolCfg)
 	if !ok {
 		return
 	}
@@ -955,29 +1072,34 @@ func openSQLiteReadPool(logConfig *gorm.Config) {
 			SkipDefaultTransaction: true,
 		}
 	}
-	roDB, roErr := gorm.Open(sqlite.Open(readDSN), logConfig)
+	ensureSQLiteReadDriver()
+	roDB, roErr := gorm.Open(sqlite.New(sqlite.Config{
+		DriverName: sqliteReadDriverName,
+		DSN:        readDSN,
+	}), logConfig)
 	if roErr != nil {
 		logger.Errorf("dbcore", "Failed to open SQLite read-only pool (falling back to primary): %v", roErr)
 		return
 	}
 	if sqlRO, dbErr := roDB.DB(); dbErr == nil {
-		sqlRO.SetMaxOpenConns(6)
-		sqlRO.SetMaxIdleConns(4)
+		sqlRO.SetMaxOpenConns(poolCfg.MaxOpenConns)
+		sqlRO.SetMaxIdleConns(poolCfg.MaxIdleConns)
+		sqlRO.SetConnMaxIdleTime(poolCfg.ConnMaxIdle)
 		sqlRO.SetConnMaxLifetime(0)
 	}
-	roDB.Exec("PRAGMA query_only = ON;")
-	roDB.Exec("PRAGMA busy_timeout = 5000;")
-	roDB.Exec("PRAGMA temp_store = MEMORY;")
 
 	readPoolMu.Lock()
+	if readPoolClosed {
+		readPoolMu.Unlock()
+		if sqlRO, dbErr := roDB.DB(); dbErr == nil {
+			_ = sqlRO.Close()
+		}
+		return
+	}
 	old := readInstance
 	readInstance = roDB
 	readPoolMu.Unlock()
-	if old != nil {
-		if sqlOld, err := old.DB(); err == nil {
-			_ = sqlOld.Close()
-		}
-	}
+	drainAndCloseSQLiteReadPool(old)
 }
 
 // pauseSQLiteReadPool temporarily closes the read-only SQLite pool so exclusive
@@ -989,11 +1111,7 @@ func pauseSQLiteReadPool() func() {
 	readInstance = nil
 	cfg := readLogConfig
 	readPoolMu.Unlock()
-	if old != nil {
-		if sqlOld, err := old.DB(); err == nil {
-			_ = sqlOld.Close()
-		}
-	}
+	drainAndCloseSQLiteReadPool(old)
 	return func() {
 		if old != nil {
 			openSQLiteReadPool(cfg)
@@ -1005,6 +1123,7 @@ func pauseSQLiteReadPool() func() {
 func Close() error {
 	var closeErr error
 	readPoolMu.Lock()
+	readPoolClosed = true
 	ro := readInstance
 	readInstance = nil
 	readPoolMu.Unlock()
@@ -1020,6 +1139,11 @@ func Close() error {
 		if err != nil {
 			closeErr = errors.Join(closeErr, err)
 		} else {
+			if flags.IsSQLite() {
+				optCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = sqlDB.ExecContext(optCtx, "PRAGMA optimize;")
+				cancel()
+			}
 			closeErr = errors.Join(closeErr, sqlDB.Close())
 		}
 	}
@@ -1062,19 +1186,19 @@ func doInitialize() error {
 	if err != nil {
 		return fmt.Errorf("restore staged backup: %w", err)
 	}
-	if err := adoptLegacyKomariSQLite(); err != nil {
-		return fmt.Errorf("adopt Komari Lite database: %w", err)
-	}
 	initialized := false
 	defer func() {
 		if initialized || pendingRestore == nil {
 			return
 		}
-		if readInstance != nil {
-			if sqlDB, closeErr := readInstance.DB(); closeErr == nil {
+		readPoolMu.Lock()
+		ro := readInstance
+		readInstance = nil
+		readPoolMu.Unlock()
+		if ro != nil {
+			if sqlDB, closeErr := ro.DB(); closeErr == nil {
 				_ = sqlDB.Close()
 			}
-			readInstance = nil
 		}
 		if instance != nil {
 			if sqlDB, closeErr := instance.DB(); closeErr == nil {
@@ -1111,7 +1235,11 @@ func doInitialize() error {
 		//   - _journal_mode=WAL / _synchronous=NORMAL：与下方 PRAGMA 保持一致，
 		//     在 DSN 层为所有连接预设。
 		dsn := buildSQLiteDSN(flags.DatabaseFile)
-		instance, err = gorm.Open(sqlite.Open(dsn), logConfig)
+		ensureSQLiteWriteDriver()
+		instance, err = gorm.Open(sqlite.New(sqlite.Config{
+			DriverName: sqliteWriteDriverName,
+			DSN:        dsn,
+		}), logConfig)
 		if err != nil {
 			return fmt.Errorf("failed to connect to SQLite3 database: %w", err)
 		}
@@ -1125,16 +1253,17 @@ func doInitialize() error {
 		} else {
 			logger.Errorf("dbcore", "Failed to access underlying sql.DB for SQLite tuning: %v", dbErr)
 		}
-		instance.Exec("PRAGMA wal = ON;")
+		if !dbFileExistedAtStartup && !strings.Contains(strings.ToLower(dsn), "mode=memory") && flags.DatabaseFile != ":memory:" {
+			// Configure incremental auto-vacuum on brand-new SQLite files before
+			// creating tables so deleted rows can be reclaimed in small steps
+			// without full VACUUM stalls. Because buildSQLiteDSN enables WAL on
+			// open (initializing page 1), an immediate VACUUM on the empty DB
+			// (<1ms) is required to persist auto_vacuum = INCREMENTAL (2).
+			instance.Exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+		}
 		if err := instance.Exec("PRAGMA journal_mode = WAL;").Error; err != nil {
 			logger.Errorf("dbcore", "Failed to enable WAL mode for SQLite: %v", err)
 		}
-		instance.Exec("PRAGMA synchronous = NORMAL;")
-		instance.Exec("PRAGMA busy_timeout = 5000;")
-		instance.Exec("PRAGMA wal_autocheckpoint = 256;")
-		instance.Exec("PRAGMA journal_size_limit = 1048576;")
-		instance.Exec(fmt.Sprintf("PRAGMA cache_size = -%d;", mainDatabaseCacheSizeKB()))
-		instance.Exec("PRAGMA temp_store = MEMORY;")
 		instance.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 	default:
 		return fmt.Errorf("unsupported database type: %s (supported: %s)", flags.DatabaseType, flags.SupportedDatabaseTypes())
@@ -1143,22 +1272,17 @@ func doInitialize() error {
 		return fmt.Errorf("failed to run startup migrations: %w", err)
 	}
 	config.SetDb(instance)
-	if err := preserveLegacyHTTPSListen(); err != nil {
-		return fmt.Errorf("preserve HTTPS listen: %w", err)
-	}
 
-	// 配置库就绪后、执行后续 AutoMigrate 与一次性 metrics 迁移之前：
+	// 配置库就绪后、执行后续 AutoMigrate 之前：
 	// 基于配置中的版本标记检测升级并自动备份 ./data，便于回滚。
 	backupOnVersionUpgrade()
 
 	// 自动迁移模型
 	//
 	// 注意：负载/GPU/ping 历史监控数据运行期全部走 metric store（默认 SQLite
-	// ./data/metrics.db，或配置的 MySQL/PostgreSQL）。旧的 records /
-	// records_long_term / gpu_records / ping_records 表不再建表、不再写入。
-	// 若升级时旧表仍存在，会在 pkg/migrations.RunMetricStoreMigrations 中先导入再清理。
-	// models.Record / models.PingRecord / models.GPURecord 结构体仍作为
-	// metric store 的读写 DTO 和旧表导入 DTO 保留在 models 包中。
+	// ./data/metrics.db，或配置的 MySQL/PostgreSQL）。
+	// models.Record / models.PingRecord / models.GPURecord 结构体作为
+	// metric store 的读写 DTO 保留在 models 包中。
 
 	copyLegacyReturnRouteNotify := instance.Migrator().HasTable("return_route_tasks") &&
 		!instance.Migrator().HasColumn("return_route_tasks", "notify_recovery")
@@ -1175,6 +1299,7 @@ func doInitialize() error {
 		&models.MetricCleanupJob{},
 		&models.OfflineNotification{},
 		&models.TrafficReportNotification{},
+		&models.TrafficReminderState{},
 		&models.TrafficDailyLedger{},
 		&models.TrafficCycleFirstDay{},
 		&models.TrafficCalibrationAdjustment{},
@@ -1217,6 +1342,31 @@ func doInitialize() error {
 		WHERE idempotency_key IS NOT NULL AND idempotency_key != ''
 	`).Error; err != nil {
 		return fmt.Errorf("failed to create mcp idempotency index: %w", err)
+	}
+	if err := instance.Exec(`
+		CREATE INDEX IF NOT EXISTS idx_billing_price_versions_open
+		ON billing_price_versions(client)
+		WHERE effective_to IS NULL
+	`).Error; err != nil {
+		return fmt.Errorf("failed to create billing open price version index: %w", err)
+	}
+	// Upgrade legacy (id)-only partial index to covering (fx_snapshot_id, id)
+	// so SQLite's query planner prefers it over the single-column fx_snapshot_id index.
+	var unbackfilledIdxSQL string
+	_ = instance.Raw(
+		`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_billing_price_versions_unbackfilled_fx'`,
+	).Scan(&unbackfilledIdxSQL).Error
+	if unbackfilledIdxSQL != "" && !strings.Contains(strings.ToLower(unbackfilledIdxSQL), "(fx_snapshot_id") {
+		if err := instance.Exec(`DROP INDEX IF EXISTS idx_billing_price_versions_unbackfilled_fx`).Error; err != nil {
+			return fmt.Errorf("failed to drop legacy billing unbackfilled fx index: %w", err)
+		}
+	}
+	if err := instance.Exec(`
+		CREATE INDEX IF NOT EXISTS idx_billing_price_versions_unbackfilled_fx
+		ON billing_price_versions(fx_snapshot_id, id)
+		WHERE fx_snapshot_id IS NULL AND price_micros > 0 AND currency_valid = 1
+	`).Error; err != nil {
+		return fmt.Errorf("failed to create billing unbackfilled fx index: %w", err)
 	}
 	if err := billing.EnsureInitialPriceVersions(instance, time.Now().UTC()); err != nil {
 		return fmt.Errorf("failed to initialize billing price versions: %w", err)
@@ -1263,8 +1413,7 @@ func doInitialize() error {
 		return fmt.Errorf("failed to clean orphaned client data: %w", err)
 	}
 
-	readLogConfig = logConfig
-	openSQLiteReadPool(logConfig)
+	initSQLiteReadPool(logConfig)
 
 	initialized = true
 	return nil
@@ -1349,6 +1498,7 @@ func cleanupOrphanedClientData(db *gorm.DB) error {
 			"traffic daily ledger":            &models.TrafficDailyLedger{},
 			"traffic cycle first days":        &models.TrafficCycleFirstDay{},
 			"traffic calibration adjustments": &models.TrafficCalibrationAdjustment{},
+			"traffic reminder states":         &models.TrafficReminderState{},
 		} {
 			if !tx.Migrator().HasTable(model) {
 				continue
@@ -1439,24 +1589,6 @@ func cleanupOrphanedClientData(db *gorm.DB) error {
 
 		if err := billing.CloseOrphanedPriceVersions(tx, time.Now()); err != nil {
 			return fmt.Errorf("close orphaned billing versions: %w", err)
-		}
-
-		for _, table := range []string{"records", "records_long_term", "gpu_records", "ping_records"} {
-			if !tx.Migrator().HasTable(table) {
-				continue
-			}
-			predicate := fmt.Sprintf(`NOT EXISTS (
-				SELECT 1 FROM clients WHERE clients.uuid = %s.client
-			)`, table)
-			if table == "ping_records" {
-				predicate += ` OR NOT EXISTS (
-					SELECT 1 FROM ping_tasks WHERE ping_tasks.id = ping_records.task_id
-				)`
-			}
-			query := "DELETE FROM " + table + " WHERE " + predicate
-			if err := tx.Exec(query).Error; err != nil {
-				return fmt.Errorf("delete orphaned rows from legacy table %s: %w", table, err)
-			}
 		}
 		return nil
 	})

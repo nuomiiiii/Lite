@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"sync"
 	"time"
 
@@ -54,6 +55,7 @@ type calibrationDay struct {
 type calibratedCycleCacheState struct {
 	sync.Mutex
 	db          *gorm.DB
+	generation  uint64
 	expires     time.Time
 	values      map[string]Usage
 	unavailable map[string]struct{}
@@ -76,9 +78,25 @@ func cloneStringSet(src map[string]struct{}) map[string]struct{} {
 }
 
 var (
-	calibratedCycleCache  calibratedCycleCacheState
-	calibratedCycleFlight singleflight.Group
+	calibratedCycleCache    calibratedCycleCacheState
+	calibratedCycleFlight   singleflight.Group
+	calibrationInvalidation struct {
+		sync.RWMutex
+		callbacks []func()
+	}
 )
+
+// OnCalibrationInvalidated registers a callback invoked whenever calibrated
+// cycle data is invalidated so downstream dashboard and websocket caches drop
+// stale traffic snapshots immediately.
+func OnCalibrationInvalidated(fn func()) {
+	if fn == nil {
+		return
+	}
+	calibrationInvalidation.Lock()
+	calibrationInvalidation.callbacks = append(calibrationInvalidation.callbacks, fn)
+	calibrationInvalidation.Unlock()
+}
 
 var metricUsageForCalibration = MetricUsage
 
@@ -477,10 +495,7 @@ func CalibrateCurrentCycle(ctx context.Context, db *gorm.DB, client models.Clien
 				if err := tx.Create(&anchor).Error; err != nil {
 					return err
 				}
-				if snapshot.HistoryComplete {
-					return nil
-				}
-				return markCycleFirstDayRecovered(ctx, tx, client, now)
+				return ensureCalibrationFirstDay(ctx, tx, client, snapshot, days, now)
 			}); err != nil {
 				return CalibrationSnapshot{}, fmt.Errorf("save traffic calibration anchor: %w", err)
 			}
@@ -539,10 +554,7 @@ func CalibrateCurrentCycle(ctx context.Context, db *gorm.DB, client models.Clien
 		if err := tx.Create(&rows).Error; err != nil {
 			return err
 		}
-		if snapshot.HistoryComplete {
-			return nil
-		}
-		return markCycleFirstDayRecovered(ctx, tx, client, now)
+		return ensureCalibrationFirstDay(ctx, tx, client, snapshot, days, now)
 	}); err != nil {
 		return CalibrationSnapshot{}, fmt.Errorf("save traffic calibration: %w", err)
 	}
@@ -688,6 +700,7 @@ func CurrentCalibratedCycleUsages(ctx context.Context, db *gorm.DB, now time.Tim
 // raw uncalibrated Agent counters.
 func CurrentCalibratedCycleState(ctx context.Context, db *gorm.DB, now time.Time) (map[string]Usage, map[string]struct{}, error) {
 	calibratedCycleCache.Lock()
+	startGen := calibratedCycleCache.generation
 	if calibratedCycleCache.db == db && now.Before(calibratedCycleCache.expires) && calibratedCycleCache.values != nil {
 		values := cloneUsageMap(calibratedCycleCache.values)
 		unavailable := cloneStringSet(calibratedCycleCache.unavailable)
@@ -696,10 +709,10 @@ func CurrentCalibratedCycleState(ctx context.Context, db *gorm.DB, now time.Time
 	}
 	calibratedCycleCache.Unlock()
 
-	sfKey := fmt.Sprintf("%p|%s", db, BeijingDay(now).Format(time.DateOnly))
+	sfKey := fmt.Sprintf("%p|%d|%s", db, startGen, BeijingDay(now).Format(time.DateOnly))
 	resCh := calibratedCycleFlight.DoChan(sfKey, func() (any, error) {
 		calibratedCycleCache.Lock()
-		if calibratedCycleCache.db == db && now.Before(calibratedCycleCache.expires) && calibratedCycleCache.values != nil {
+		if calibratedCycleCache.generation == startGen && calibratedCycleCache.db == db && now.Before(calibratedCycleCache.expires) && calibratedCycleCache.values != nil {
 			snap := calibratedCycleSnapshot{
 				values:      cloneUsageMap(calibratedCycleCache.values),
 				unavailable: cloneStringSet(calibratedCycleCache.unavailable),
@@ -712,7 +725,7 @@ func CurrentCalibratedCycleState(ctx context.Context, db *gorm.DB, now time.Time
 		// Use context.WithoutCancel so one caller's canceled request does not abort
 		// the shared refresh for concurrent callers.
 		loadCtx := context.WithoutCancel(ctx)
-		cutoff := BeijingDay(now).AddDate(0, 0, -32).Format(time.DateOnly)
+		cutoff := BeijingDay(now).AddDate(0, 0, -35).Format(time.DateOnly)
 		var refs []struct {
 			Client string
 			Cycle  string
@@ -726,10 +739,12 @@ func CurrentCalibratedCycleState(ctx context.Context, db *gorm.DB, now time.Time
 		}
 		if len(refs) == 0 {
 			calibratedCycleCache.Lock()
-			calibratedCycleCache.db = db
-			calibratedCycleCache.values = map[string]Usage{}
-			calibratedCycleCache.unavailable = map[string]struct{}{}
-			calibratedCycleCache.expires = now.Add(calibratedCycleCacheTTL)
+			if calibratedCycleCache.generation == startGen {
+				calibratedCycleCache.db = db
+				calibratedCycleCache.values = map[string]Usage{}
+				calibratedCycleCache.unavailable = map[string]struct{}{}
+				calibratedCycleCache.expires = now.Add(calibratedCycleCacheTTL)
+			}
 			calibratedCycleCache.Unlock()
 			return calibratedCycleSnapshot{
 				values:      map[string]Usage{},
@@ -748,12 +763,31 @@ func CurrentCalibratedCycleState(ctx context.Context, db *gorm.DB, now time.Time
 		for _, ref := range refs {
 			cycles[ref.Client] = append(cycles[ref.Client], ref.Cycle)
 		}
-		values := make(map[string]Usage)
-		unavailable := make(map[string]struct{})
+		type activeCalibratedClient struct {
+			client      models.Client
+			cycleStart  time.Time
+			cycle       string
+			startDay    time.Time
+			ledgerStart time.Time
+		}
+		today := BeijingDay(now)
+		activeList := make([]activeCalibratedClient, 0, len(clients))
+		activeIDs := make([]string, 0, len(clients))
+		activeCycles := make([]string, 0, len(clients))
+		ensureGroups := map[string]struct {
+			start time.Time
+			ids   []string
+		}{}
+		var minLedgerStart time.Time
+		firstDayIDs := make([]string, 0)
 		for _, client := range clients {
+			cycleStart, current, err := CurrentTrafficCycleFor(client, now)
+			if err != nil {
+				continue
+			}
 			active := false
 			for _, cycle := range cycles[client.UUID] {
-				if _, current, err := CurrentTrafficCycleFor(client, now); err == nil && current == cycle {
+				if current == cycle {
 					active = true
 					break
 				}
@@ -761,18 +795,215 @@ func CurrentCalibratedCycleState(ctx context.Context, db *gorm.DB, now time.Time
 			if !active {
 				continue
 			}
-			snapshot, err := loadCalibrationSummary(loadCtx, db, client, now)
-			if err != nil || !snapshot.HistoryComplete {
-				unavailable[client.UUID] = struct{}{}
-				continue
+			startDay := BeijingDay(cycleStart)
+			if startDay.IsZero() || startDay.After(today) {
+				startDay = today
 			}
-			values[client.UUID] = snapshot.Effective
+			ledgerStart := startDay
+			if !isBeijingMidnight(cycleStart) {
+				ledgerStart = startDay.AddDate(0, 0, 1)
+			}
+			activeList = append(activeList, activeCalibratedClient{
+				client:      client,
+				cycleStart:  cycleStart,
+				cycle:       current,
+				startDay:    startDay,
+				ledgerStart: ledgerStart,
+			})
+			activeIDs = append(activeIDs, client.UUID)
+			activeCycles = append(activeCycles, current)
+			if ledgerStart.Before(today) {
+				lk := dayKey(ledgerStart)
+				grp := ensureGroups[lk]
+				grp.start = ledgerStart
+				grp.ids = append(grp.ids, client.UUID)
+				ensureGroups[lk] = grp
+				if minLedgerStart.IsZero() || ledgerStart.Before(minLedgerStart) {
+					minLedgerStart = ledgerStart
+				}
+			}
+			if !isBeijingMidnight(cycleStart) && startDay.Before(today) {
+				firstDayIDs = append(firstDayIDs, client.UUID)
+			}
+		}
+
+		values := make(map[string]Usage, len(activeList))
+		unavailable := make(map[string]struct{})
+		if len(activeList) > 0 {
+			ensureFailed := map[string]bool{}
+			for _, grp := range ensureGroups {
+				if err := EnsureRange(loadCtx, db, grp.ids, grp.start, today); err != nil {
+					for _, id := range grp.ids {
+						ensureFailed[id] = true
+					}
+				}
+			}
+
+			ledgerByClient := make(map[string]map[string]Usage, len(activeIDs))
+			if !minLedgerStart.IsZero() {
+				var ledgerRows []models.TrafficDailyLedger
+				if err := db.WithContext(loadCtx).
+					Select("client", "day", "up_bytes", "down_bytes").
+					Where("client IN ? AND day >= ? AND day < ?", activeIDs, dayKey(minLedgerStart), dayKey(today)).
+					Find(&ledgerRows).Error; err != nil {
+					return nil, fmt.Errorf("read settled traffic before calibration: %w", err)
+				}
+				for _, row := range ledgerRows {
+					m := ledgerByClient[row.Client]
+					if m == nil {
+						m = make(map[string]Usage)
+						ledgerByClient[row.Client] = m
+					}
+					m[row.Day] = Usage{Up: row.UpBytes, Down: row.DownBytes}
+				}
+			}
+
+			adjByClientCycle := make(map[string]map[string]SignedUsage, len(activeIDs))
+			var adjRows []struct {
+				Client    string
+				Cycle     string
+				Day       string
+				UpDelta   int64
+				DownDelta int64
+			}
+			if err := db.WithContext(loadCtx).Model(&models.TrafficCalibrationAdjustment{}).
+				Select("client, cycle, day, SUM(up_delta) AS up_delta, SUM(down_delta) AS down_delta").
+				Where("client IN ? AND cycle IN ?", activeIDs, activeCycles).
+				Group("client, cycle, day").
+				Scan(&adjRows).Error; err != nil {
+				return nil, fmt.Errorf("read traffic calibration adjustments: %w", err)
+			}
+			for _, row := range adjRows {
+				key := row.Client + "\x00" + row.Cycle
+				m := adjByClientCycle[key]
+				if m == nil {
+					m = make(map[string]SignedUsage)
+					adjByClientCycle[key] = m
+				}
+				m[row.Day] = SignedUsage{Up: row.UpDelta, Down: row.DownDelta}
+			}
+
+			storedFirstDays := make(map[string]models.TrafficCycleFirstDay, len(firstDayIDs))
+			if len(firstDayIDs) > 0 {
+				var firstRows []models.TrafficCycleFirstDay
+				if err := db.WithContext(loadCtx).
+					Where("client IN ? AND cycle IN ?", firstDayIDs, activeCycles).
+					Find(&firstRows).Error; err != nil {
+					return nil, fmt.Errorf("read stored first-day traffic: %w", err)
+				}
+				for _, row := range firstRows {
+					storedFirstDays[row.Client+"\x00"+row.Cycle] = row
+				}
+			}
+
+			var batchTodayUsage map[string]Usage
+			batchTodayFailed := false
+			useBatchMetrics := reflect.ValueOf(metricUsageForCalibration).Pointer() == reflect.ValueOf(MetricUsage).Pointer()
+			if useBatchMetrics {
+				todayBatchIDs := make([]string, 0, len(activeList))
+				for _, item := range activeList {
+					if ensureFailed[item.client.UUID] || item.cycleStart.After(today) {
+						continue
+					}
+					todayBatchIDs = append(todayBatchIDs, item.client.UUID)
+				}
+				if len(todayBatchIDs) > 0 {
+					var batchErr error
+					batchTodayUsage, _, batchErr = MetricUsageByHourBatch(loadCtx, todayBatchIDs, today.UTC(), now.UTC())
+					if batchErr != nil {
+						batchTodayFailed = true
+					}
+				}
+			}
+
+			for _, item := range activeList {
+				client := item.client
+				if ensureFailed[client.UUID] {
+					unavailable[client.UUID] = struct{}{}
+					continue
+				}
+				daysByKey, dayKeys := calibrationDaysByKey(item.cycleStart, today)
+				if item.ledgerStart.Before(today) {
+					minDay := dayKey(item.ledgerStart)
+					maxDay := dayKey(today)
+					for dayStr, u := range ledgerByClient[client.UUID] {
+						if dayStr >= minDay && dayStr < maxDay {
+							if d := daysByKey[dayStr]; d != nil {
+								d.Raw = u
+							}
+						}
+					}
+				}
+
+				historyComplete := true
+				if !isBeijingMidnight(item.cycleStart) && item.startDay.Before(today) {
+					if row, found := storedFirstDays[client.UUID+"\x00"+item.cycle]; found && (row.Sealed || row.Recovered) {
+						dayKeys = applyCurrentDayUsage(daysByKey, dayKeys, item.startDay, firstDayUsage(row))
+					} else {
+						first, available, err := syncCycleFirstDay(loadCtx, db, client, now)
+						if err != nil {
+							unavailable[client.UUID] = struct{}{}
+							continue
+						}
+						if available {
+							dayKeys = applyCurrentDayUsage(daysByKey, dayKeys, item.startDay, first)
+						} else {
+							historyComplete = false
+						}
+					}
+				}
+				if !historyComplete {
+					unavailable[client.UUID] = struct{}{}
+					continue
+				}
+
+				var current Usage
+				var metricErr error
+				if useBatchMetrics && !item.cycleStart.After(today) {
+					if batchTodayFailed {
+						metricErr = errors.New("batch metric usage failed")
+					} else {
+						current = batchTodayUsage[client.UUID]
+					}
+				} else {
+					currentStart := today
+					if item.cycleStart.After(currentStart) {
+						currentStart = item.cycleStart
+					}
+					current, metricErr = metricUsageForCalibration(loadCtx, client.UUID, currentStart.UTC(), now.UTC())
+				}
+				if metricErr != nil {
+					unavailable[client.UUID] = struct{}{}
+					continue
+				}
+				dayKeys = applyCurrentDayUsage(daysByKey, dayKeys, today, current)
+
+				for dayStr, adj := range adjByClientCycle[client.UUID+"\x00"+item.cycle] {
+					if d := daysByKey[dayStr]; d != nil {
+						d.Adjustment = adj
+					}
+				}
+				var effective Usage
+				for _, key := range dayKeys {
+					d := daysByKey[key]
+					if d == nil {
+						continue
+					}
+					effective = addUsage(effective, Usage{
+						Up:   addSignedNonNegative(d.Raw.Up, d.Adjustment.Up),
+						Down: addSignedNonNegative(d.Raw.Down, d.Adjustment.Down),
+					})
+				}
+				values[client.UUID] = effective
+			}
 		}
 		calibratedCycleCache.Lock()
-		calibratedCycleCache.db = db
-		calibratedCycleCache.values = cloneUsageMap(values)
-		calibratedCycleCache.unavailable = cloneStringSet(unavailable)
-		calibratedCycleCache.expires = now.Add(calibratedCycleCacheTTL)
+		if calibratedCycleCache.generation == startGen {
+			calibratedCycleCache.db = db
+			calibratedCycleCache.values = cloneUsageMap(values)
+			calibratedCycleCache.unavailable = cloneStringSet(unavailable)
+			calibratedCycleCache.expires = now.Add(calibratedCycleCacheTTL)
+		}
 		calibratedCycleCache.Unlock()
 		return calibratedCycleSnapshot{
 			values:      values,
@@ -794,10 +1025,56 @@ func CurrentCalibratedCycleState(ctx context.Context, db *gorm.DB, now time.Time
 
 func InvalidateCalibratedCycleCache() {
 	calibratedCycleCache.Lock()
+	calibratedCycleCache.generation++
 	calibratedCycleCache.expires = time.Time{}
 	calibratedCycleCache.values = nil
 	calibratedCycleCache.unavailable = nil
 	calibratedCycleCache.Unlock()
+
+	calibrationInvalidation.RLock()
+	callbacks := append([]func(){}, calibrationInvalidation.callbacks...)
+	calibrationInvalidation.RUnlock()
+	for _, fn := range callbacks {
+		fn()
+	}
+}
+
+func ensureCalibrationFirstDay(
+	ctx context.Context,
+	tx *gorm.DB,
+	client models.Client,
+	snapshot CalibrationSnapshot,
+	days []calibrationDay,
+	now time.Time,
+) error {
+	if !snapshot.HistoryComplete {
+		return markCycleFirstDayRecovered(ctx, tx, client, now)
+	}
+	if isBeijingMidnight(snapshot.CycleStart) {
+		return nil
+	}
+	startDay := BeijingDay(snapshot.CycleStart)
+	if !startDay.Equal(BeijingDay(now)) || !tx.Migrator().HasTable(&models.TrafficCycleFirstDay{}) {
+		return nil
+	}
+	_, found, err := loadStoredCycleFirstDay(ctx, tx, client.UUID, snapshot.Cycle)
+	if err != nil || found {
+		return err
+	}
+	var raw Usage
+	if len(days) > 0 {
+		raw = days[0].Raw
+	}
+	return upsertCycleFirstDay(ctx, tx, models.TrafficCycleFirstDay{
+		Client:       client.UUID,
+		Cycle:        snapshot.Cycle,
+		Day:          dayKey(startDay),
+		UpBytes:      raw.Up,
+		DownBytes:    raw.Down,
+		CoveredUntil: now.Add(time.Nanosecond),
+		Sealed:       false,
+		Recovered:    false,
+	})
 }
 
 // RemapCalibrationOnScheduleChange migrates active calibration rows when an
@@ -837,11 +1114,16 @@ func RemapCalibrationOnScheduleChange(ctx context.Context, db *gorm.DB, previous
 		InvalidateCalibratedCycleCache()
 		return nil
 	}
+	newStartDayKey := dayKey(BeijingDay(newStart))
 	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&models.TrafficCalibrationAdjustment{}).
-			Where("client = ? AND cycle = ?", previous.UUID, oldCycle).
-			Update("cycle", newCycle).Error; err != nil {
-			return err
+		res := tx.Model(&models.TrafficCalibrationAdjustment{}).
+			Where("client = ? AND cycle = ? AND day >= ?", previous.UUID, oldCycle, newStartDayKey).
+			Update("cycle", newCycle)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil
 		}
 		if !isBeijingMidnight(newStart) && BeijingDay(newStart).Before(BeijingDay(now)) && !firstDayHistoryStillRetained(newStart, now) && tx.Migrator().HasTable(&models.TrafficCycleFirstDay{}) {
 			if _, found, err := loadStoredCycleFirstDay(ctx, tx, updated.UUID, newCycle); err != nil {

@@ -349,3 +349,58 @@ func newPingLossDefaultTestDB(t *testing.T, name string) *gorm.DB {
 	}).Error)
 	return db
 }
+
+func TestEditPingTasksOnlyBlocksRemovedAssignmentsNotKeptClients(t *testing.T) {
+	db := newPingLossDefaultTestDB(t, "edit-ping-task-guard-scope")
+	task := models.PingTask{
+		Name: "Scope", Clients: models.StringArray{"client-a", "client-b"}, Type: "icmp", Target: "1.1.1.1", Interval: 10,
+	}
+	require.NoError(t, db.Create(&task).Error)
+
+	updated := task
+	updated.Clients = models.StringArray{"client-a"}
+	removed, err := editPingTasks(db, []*models.PingTask{&updated})
+	require.NoError(t, err)
+	t.Cleanup(func() { metricstore.UnblockPingAssignmentWrites(removed) })
+
+	assert.False(t, metricstore.PingTaskWritesBlocked(task.Id), "EditPingTask must not install a task-wide write block that drops kept clients")
+	assert.False(t, metricstore.PingAssignmentWritesBlocked(metricstore.PingAssignment{Client: "client-a", TaskID: task.Id}))
+	assert.True(t, metricstore.PingAssignmentWritesBlocked(metricstore.PingAssignment{Client: "client-b", TaskID: task.Id}))
+
+	// A failed/rolled-back edit must not leave any assignment blocked.
+	missing := models.PingTask{Id: 999_999, Name: "Missing", Clients: models.StringArray{"client-a"}, Type: "icmp", Target: "1.1.1.1", Interval: 10}
+	_, err = editPingTasks(db, []*models.PingTask{
+		{Id: task.Id, Name: "Scope", Clients: models.StringArray{}, Type: "icmp", Target: "1.1.1.1", Interval: 10},
+		&missing,
+	})
+	require.Error(t, err)
+	assert.False(t, metricstore.PingAssignmentWritesBlocked(metricstore.PingAssignment{Client: "client-a", TaskID: task.Id}))
+}
+
+func TestPingIngestRateLimiterThrottlesFloodAndPrunesUnassigned(t *testing.T) {
+	limiter := &pingIngestRateLimiter{
+		buckets: make(map[pingIngestBucketKey]*pingIngestBucket),
+	}
+	now := time.Date(2026, 8, 13, 12, 0, 0, 0, time.UTC)
+
+	// Burst allowance passes cleanly, then immediate flood is rejected.
+	for i := 0; i < int(pingIngestBurst); i++ {
+		require.True(t, limiter.allow("rogue-node", 7, 10, now), "burst sample %d should pass", i)
+	}
+	assert.False(t, limiter.allow("rogue-node", 7, 10, now), "flood beyond burst must be rejected")
+
+	// Other nodes/tasks are isolated from rogue-node's exhaustion.
+	assert.True(t, limiter.allow("innocent-node", 7, 10, now))
+
+	// Refill allows legitimate cadence after interval elapses.
+	assert.True(t, limiter.allow("rogue-node", 7, 10, now.Add(2*time.Second)))
+
+	// Unassigned entries are pruned on schedule reload.
+	require.NoError(t, utils.ReloadPingSchedule([]models.PingTask{
+		{Id: 7, Clients: models.StringArray{"innocent-node"}, Interval: 10},
+	}))
+	t.Cleanup(func() { require.NoError(t, utils.ReloadPingSchedule(nil)) })
+	limiter.pruneUnassigned()
+	assert.Contains(t, limiter.buckets, pingIngestBucketKey{client: "innocent-node", taskID: 7})
+	assert.NotContains(t, limiter.buckets, pingIngestBucketKey{client: "rogue-node", taskID: 7})
+}

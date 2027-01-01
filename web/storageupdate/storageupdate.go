@@ -80,11 +80,16 @@ func (c *Controller) Register(r *gin.Engine) {
 	r.GET("/api/me", jsonrpc.Bind("public:getMe", jsonrpc.WithRaw()))
 	r.GET("/api/oauth", publicapi.OAuth)
 	r.GET("/api/oauth_callback", publicapi.OAuthCallback)
+	r.GET("/api/oauth/2fa/status", publicapi.OAuth2FAStatus)
+	r.POST("/api/oauth/2fa/verify", publicapi.OAuth2FAVerify)
+	r.POST("/api/oauth/2fa/cancel", publicapi.OAuth2FACancel)
+	r.POST("/api/passkeys/login/options", publicapi.PasskeyLoginOptions)
+	r.POST("/api/passkeys/login/verify", publicapi.PasskeyLoginVerify)
 
 	g := r.Group(APIPath, c.requireActive)
 	g.GET("/auth", c.authStatus)
 	g.GET("/status", c.getStatus)
-	authorized := g.Group("", api.RequireRole(api.RoleAdmin))
+	authorized := g.Group("", api.RequireRole(api.RoleAdmin), api.RejectAPIKey(), api.RejectNonSameOriginFetch())
 	authorized.POST("/retry", c.retry)
 }
 

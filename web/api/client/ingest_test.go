@@ -56,3 +56,25 @@ func TestPingResultValueKeepsFractionAndWholeMilliseconds(t *testing.T) {
 		t.Fatalf("zero precise value = %v", zero.LatencyMS())
 	}
 }
+
+func TestReportIngestRateLimiterThrottlesFlood(t *testing.T) {
+	limiter := &reportIngestRateLimiter{
+		buckets: make(map[string]*reportIngestBucket),
+	}
+	now := time.Date(2026, 9, 18, 12, 0, 0, 0, time.UTC)
+
+	for i := 0; i < int(reportIngestBurst); i++ {
+		if !limiter.allow("rogue-agent", now) {
+			t.Fatalf("burst report %d should pass", i)
+		}
+	}
+	if limiter.allow("rogue-agent", now) {
+		t.Fatal("report flood beyond burst must be rejected")
+	}
+	if !limiter.allow("innocent-agent", now) {
+		t.Fatal("innocent agent must be isolated from rogue agent rate limit")
+	}
+	if !limiter.allow("rogue-agent", now.Add(time.Second)) {
+		t.Fatal("refilled bucket after 1s should allow legitimate report")
+	}
+}

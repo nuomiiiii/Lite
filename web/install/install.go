@@ -280,6 +280,9 @@ func metricConfig(request completeRequest) (*metricstore.MetricStoreConfig, erro
 	if !ok {
 		return nil, fmt.Errorf("cannot infer monitoring database type from DSN")
 	}
+	if err := metricstore.ValidateMetricDBDSN(string(driver), dsn); err != nil {
+		return nil, err
+	}
 	return &metricstore.MetricStoreConfig{Driver: string(driver), DSN: dsn}, nil
 }
 

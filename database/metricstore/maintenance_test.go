@@ -192,6 +192,44 @@ func TestStoreOperationWaitsRespectContext(t *testing.T) {
 	}
 }
 
+func TestCloseStoreContextCanceledDoesNotTearDownStoreUnderLiveBatcher(t *testing.T) {
+	s, err := metric.Open(context.Background(), metric.SQLite(":memory:"))
+	if err != nil {
+		t.Fatalf("open metric store: %v", err)
+	}
+	if err := createMetricDefinitions(context.Background(), s); err != nil {
+		_ = s.Close()
+		t.Fatalf("create metric definitions: %v", err)
+	}
+	installTestStore(t, s)
+	StartReportBatcher()
+	t.Cleanup(func() {
+		_ = StopReportBatcher(context.Background())
+	})
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := CloseStoreContext(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CloseStoreContext(canceledCtx) = %v, want context.Canceled", err)
+	}
+	if GetStore() == nil {
+		t.Fatal("CloseStoreContext closed store despite canceled context")
+	}
+	if isStoreClosing() {
+		t.Fatal("storeClosing remained true after canceled CloseStoreContext")
+	}
+
+	// Follow-up CloseStoreContext with a valid context must close cleanly.
+	closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer closeCancel()
+	if err := CloseStoreContext(closeCtx); err != nil {
+		t.Fatalf("follow-up CloseStoreContext: %v", err)
+	}
+	if GetStore() != nil {
+		t.Fatal("expected store to be nil after successful CloseStoreContext")
+	}
+}
+
 func installTestStore(t *testing.T, s *metric.Store) {
 	t.Helper()
 	storeMigMu.Lock()

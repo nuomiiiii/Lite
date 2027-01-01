@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nuomiiiii/lite/database/auditlog"
@@ -13,8 +14,60 @@ import (
 	"github.com/nuomiiiii/lite/database/clients"
 	"github.com/nuomiiiii/lite/database/dbcore"
 	"github.com/nuomiiiii/lite/pkg/rpc"
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 )
+
+const billingOverviewCacheTTL = 30 * time.Second
+
+type billingOverviewCacheKey struct {
+	currency   string
+	beijingDay string
+	version    uint64
+	db         *gorm.DB
+}
+
+type billingOverviewCacheEntry struct {
+	value     billing.BillingOverview
+	expiresAt time.Time
+}
+
+var (
+	billingOverviewCacheMu sync.Mutex
+	billingOverviewCache   = map[billingOverviewCacheKey]billingOverviewCacheEntry{}
+	billingOverviewFlight  singleflight.Group
+)
+
+func billingReadDB(ctx context.Context) (*gorm.DB, error) {
+	readDB := dbcore.GetReadDBInstance()
+	needsBackfill, err := billing.HasUnbackfilledFX(readDB.WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if needsBackfill {
+		if err := billing.BackfillPriceVersionFX(dbcore.GetDBInstance().WithContext(ctx)); err != nil {
+			return nil, err
+		}
+	}
+	return readDB, nil
+}
+
+func cloneBillingOverview(src billing.BillingOverview) billing.BillingOverview {
+	out := src
+	if src.CoverageStart != nil {
+		copied := *src.CoverageStart
+		out.CoverageStart = &copied
+	}
+	if src.FX.FetchedAt != nil {
+		copied := *src.FX.FetchedAt
+		out.FX.FetchedAt = &copied
+	}
+	if len(src.MonthlyTrend) > 0 {
+		out.MonthlyTrend = make([]billing.PeriodAmount, len(src.MonthlyTrend))
+		copy(out.MonthlyTrend, src.MonthlyTrend)
+	}
+	return out
+}
 
 func init() {
 	RegisterWithGroupAndMeta("getBillingOverview", rpc.RoleAdmin, adminGetBillingOverview, &rpc.MethodMeta{Name: "admin:getBillingOverview", Summary: "Get the billing center overview"})
@@ -51,11 +104,68 @@ func adminGetBillingOverview(ctx context.Context, req *rpc.JsonRpcRequest) (any,
 	if err := req.BindParams(&params); err != nil {
 		return nil, invalidBillingParams(err)
 	}
-	result, err := billing.GetOverview(ctx, dbcore.GetDBInstance(), params.Currency, time.Now().UTC())
+	now := time.Now().UTC()
+	currencyKey := strings.ToUpper(strings.TrimSpace(params.Currency))
+	if currencyKey == "" {
+		currencyKey = "CNY"
+	}
+	readDB, err := billingReadDB(ctx)
 	if err != nil {
 		return nil, billingRPCError(err)
 	}
-	return result, nil
+	key := billingOverviewCacheKey{
+		currency:   currencyKey,
+		beijingDay: billing.BeijingDay(now).Format(time.DateOnly),
+		version:    billing.CacheVersion(),
+		db:         dbcore.GetDBInstance(),
+	}
+	billingOverviewCacheMu.Lock()
+	if entry, ok := billingOverviewCache[key]; ok && now.Before(entry.expiresAt) {
+		billingOverviewCacheMu.Unlock()
+		return cloneBillingOverview(entry.value), nil
+	}
+	billingOverviewCacheMu.Unlock()
+
+	flightKey := fmt.Sprintf("%s|%s|%d|%p", key.currency, key.beijingDay, key.version, key.db)
+	val, err, _ := billingOverviewFlight.Do(flightKey, func() (any, error) {
+		now := time.Now().UTC()
+		billingOverviewCacheMu.Lock()
+		if entry, ok := billingOverviewCache[key]; ok && now.Before(entry.expiresAt) {
+			billingOverviewCacheMu.Unlock()
+			return entry.value, nil
+		}
+		billingOverviewCacheMu.Unlock()
+
+		queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		loaded, loadErr := billing.GetOverview(queryCtx, readDB, params.Currency, now)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if billing.CacheVersion() == key.version {
+			billingOverviewCacheMu.Lock()
+			if len(billingOverviewCache) >= 8 {
+				for k, v := range billingOverviewCache {
+					if k.version != key.version || !now.Before(v.expiresAt) {
+						delete(billingOverviewCache, k)
+					}
+				}
+				if len(billingOverviewCache) >= 32 {
+					clear(billingOverviewCache)
+				}
+			}
+			billingOverviewCache[key] = billingOverviewCacheEntry{
+				value:     loaded,
+				expiresAt: now.Add(billingOverviewCacheTTL),
+			}
+			billingOverviewCacheMu.Unlock()
+		}
+		return loaded, nil
+	})
+	if err != nil {
+		return nil, billingRPCError(err)
+	}
+	return cloneBillingOverview(val.(billing.BillingOverview)), nil
 }
 
 func adminGetBillingServers(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -71,7 +181,11 @@ func adminGetBillingServers(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 	if err != nil {
 		return nil, invalidBillingParams(fmt.Errorf("expiry: %w", err))
 	}
-	result, err := billing.GetServers(ctx, dbcore.GetDBInstance(), billing.ServerQuery{
+	readDB, err := billingReadDB(ctx)
+	if err != nil {
+		return nil, billingRPCError(err)
+	}
+	result, err := billing.GetServers(ctx, readDB, billing.ServerQuery{
 		Currency: params.Currency, Search: params.Q, NativeCurrencies: splitCSV(params.NativeCurrencies),
 		Regions: splitCSV(params.Regions), Groups: splitCSV(params.Groups),
 		ExpiryDays: expiry, Page: page, PageSize: pageSize, Now: time.Now().UTC(),
@@ -87,7 +201,11 @@ func adminGetBillingMonthly(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	result, err := billing.GetMonthly(ctx, dbcore.GetDBInstance(), query)
+	readDB, err := billingReadDB(ctx)
+	if err != nil {
+		return nil, billingRPCError(err)
+	}
+	result, err := billing.GetMonthly(ctx, readDB, query)
 	if err != nil {
 		return nil, billingRPCError(err)
 	}
@@ -99,7 +217,11 @@ func adminGetBillingYearly(ctx context.Context, req *rpc.JsonRpcRequest) (any, *
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	result, err := billing.GetYearly(ctx, dbcore.GetDBInstance(), query)
+	readDB, err := billingReadDB(ctx)
+	if err != nil {
+		return nil, billingRPCError(err)
+	}
+	result, err := billing.GetYearly(ctx, readDB, query)
 	if err != nil {
 		return nil, billingRPCError(err)
 	}
@@ -141,7 +263,7 @@ func adminGetBillingEntries(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 	if err := validateBillingDateRange(params.From, params.To); err != nil {
 		return nil, invalidBillingParams(err)
 	}
-	result, err := billing.GetEntries(ctx, dbcore.GetDBInstance(), billing.EntryQuery{
+	result, err := billing.GetEntries(ctx, dbcore.GetReadDBInstance(), billing.EntryQuery{
 		Currency: params.Currency, Client: params.Client, From: params.From, To: params.To,
 		Types: splitCSV(params.Types), Q: params.Q, Page: page, PageSize: pageSize, Now: time.Now().UTC(),
 	})

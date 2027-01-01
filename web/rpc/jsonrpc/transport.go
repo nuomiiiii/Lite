@@ -2,7 +2,6 @@ package jsonrpc
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,7 +11,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/nuomiiiii/lite/database/accounts"
-	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/database/clients"
 	"github.com/nuomiiiii/lite/pkg/rpc"
 	"github.com/nuomiiiii/lite/web/api"
 	"github.com/nuomiiiii/lite/web/connection"
@@ -57,7 +56,11 @@ func dispatchWithSensitive(ctx context.Context, c *gin.Context, meta *rpc.Contex
 		if code == "" && c != nil {
 			code = headerOrQueryTwoFACode(c)
 		}
-		if err := api.VerifySensitive2FACore(meta.Principal.UserUUID, code, meta.Principal.IsAPIKey); err != nil {
+		clientIP := ""
+		if c != nil {
+			clientIP = c.ClientIP()
+		}
+		if err := api.VerifySensitive2FACoreWithIP(meta.Principal.UserUUID, code, clientIP, meta.Principal.IsAPIKey); err != nil {
 			return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, err.Error(), nil)
 		}
 	}
@@ -86,16 +89,44 @@ func headerOrQueryTwoFACode(c *gin.Context) string {
 	return ""
 }
 
+const (
+	rpcAnonymousBodyLimit      int64 = 64 << 10
+	rpcAuthenticatedBodyLimit  int64 = 8 << 20
+	rpcAnonymousBatchLimit           = 20
+	rpcAuthenticatedBatchLimit       = 100
+)
+
+func rpcRequestSizeLimit(meta *rpc.ContextMeta) int64 {
+	if meta != nil && meta.Principal != nil && meta.Principal.Type != rpc.PrincipalAnonymous {
+		return rpcAuthenticatedBodyLimit
+	}
+	return rpcAnonymousBodyLimit
+}
+
+func rpcBatchLimit(meta *rpc.ContextMeta) int {
+	if meta != nil && meta.Principal != nil && meta.Principal.Type != rpc.PrincipalAnonymous {
+		return rpcAuthenticatedBatchLimit
+	}
+	return rpcAnonymousBatchLimit
+}
+
+const rpcWebSocketReadTimeout = 60 * time.Second
+
 func serveWebSocket(c *gin.Context) {
 	_conn, err := api.UpgradeWebSocket(c)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Failed to upgrade to WebSocket." + err.Error()})
 		return
 	}
+	meta := buildContextMeta(c)
+	_conn.SetReadLimit(rpcRequestSizeLimit(meta))
+	_ = _conn.SetReadDeadline(time.Now().Add(rpcWebSocketReadTimeout))
+	_conn.SetPongHandler(func(string) error {
+		return _conn.SetReadDeadline(time.Now().Add(rpcWebSocketReadTimeout))
+	})
 	conn := connection.NewSafeConn(_conn)
 	defer conn.Close()
 
-	meta := buildContextMeta(c)
 	for {
 		var req rpc.JsonRpcRequest
 		if err := conn.ReadJSON(&req); err != nil {
@@ -108,18 +139,57 @@ func serveWebSocket(c *gin.Context) {
 			// 其它视为连接/IO 错误，结束循环
 			break
 		}
+		_ = _conn.SetReadDeadline(time.Now().Add(rpcWebSocketReadTimeout))
 		if jerr := req.Validate(); jerr != nil {
 			conn.WriteJSON(jerr.ResponseWithID(req.ID))
 			continue
 		}
+		if errMsg := revalidateRPCWebSocketAuth(c, meta); errMsg != "" {
+			conn.WriteJSON(rpc.ErrorResponse(req.ID, rpc.PermissionDenied, errMsg, nil))
+			break
+		}
 		// 同步写：SafeConn 内部有锁，串行写避免响应乱序与并发竞态。
-		conn.WriteJSON(dispatchWithSensitive(context.Background(), c, meta, &req))
+		conn.WriteJSON(dispatchWithSensitive(c.Request.Context(), c, meta, &req))
 	}
 }
 
+func revalidateRPCWebSocketAuth(c *gin.Context, meta *rpc.ContextMeta) string {
+	if meta == nil || meta.Principal == nil {
+		return ""
+	}
+	switch meta.Principal.Type {
+	case rpc.PrincipalUser:
+		if meta.SessionToken != "" && !accounts.SessionStillValid(meta.Principal.UserUUID, meta.SessionToken) {
+			return "session expired"
+		}
+	case rpc.PrincipalAPIKey:
+		if !api.IsSiteAPIKey(c.GetHeader("Authorization")) {
+			return "API key revoked"
+		}
+	case rpc.PrincipalAgent:
+		if meta.ClientToken == "" || meta.ClientUUID == "" {
+			return "agent token revoked"
+		}
+		if uuid, err := clients.GetClientUUIDByToken(meta.ClientToken); err != nil || uuid != meta.ClientUUID {
+			return "agent token revoked"
+		}
+	case rpc.PrincipalAnonymous:
+		meta.TempShareValid = api.HasTempShareAccess(c)
+	}
+	return ""
+}
+
 func servePost(c *gin.Context) {
+	meta := buildContextMeta(c)
+	limit := rpcRequestSizeLimit(meta)
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, rpc.ErrorResponse(nil, rpc.InvalidRequest, "request body exceeds size limit", nil))
+			return
+		}
 		c.JSON(http.StatusBadRequest, rpc.ErrorResponse(nil, rpc.ParseError, "read body error", err.Error()))
 		return
 	}
@@ -128,10 +198,16 @@ func servePost(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, jerr.Response())
 		return
 	}
-	meta := buildContextMeta(c)
+	if len(requests) > rpcBatchLimit(meta) {
+		c.JSON(http.StatusBadRequest, rpc.ErrorResponse(nil, rpc.InvalidRequest, "batch size exceeds limit", nil))
+		return
+	}
 
 	responses := make([]*rpc.JsonRpcResponse, 0, len(requests))
 	for _, rreq := range requests {
+		if c.Request.Context().Err() != nil {
+			break
+		}
 		applyTokenResponseHeaders(c, rreq.Method)
 		responses = append(responses, dispatchWithSensitive(c.Request.Context(), c, meta, rreq))
 	}
@@ -185,26 +261,6 @@ func buildContextMeta(c *gin.Context) *rpc.ContextMeta {
 	}
 
 	// 临时分享访问许可。
-	meta.TempShareValid = hasTempShareAccess(c)
+	meta.TempShareValid = api.HasTempShareAccess(c)
 	return meta
-}
-
-// hasTempShareAccess 校验 temp_key cookie 是否为有效的临时分享访问许可。
-func hasTempShareAccess(c *gin.Context) bool {
-	tempKey, err := c.Cookie("temp_key")
-	if err != nil || tempKey == "" {
-		return false
-	}
-	expireAt, err := config.GetAs[int64]("tempory_share_token_expire_at", 0)
-	if err != nil {
-		return false
-	}
-	allowKey, err := config.GetAs[string]("tempory_share_token", "")
-	if err != nil || allowKey == "" {
-		return false
-	}
-	if subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowKey)) != 1 {
-		return false
-	}
-	return expireAt >= time.Now().Unix()
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nuomiiiii/lite/database/alertsilence"
+	"github.com/nuomiiiii/lite/database/clients"
 	"github.com/nuomiiiii/lite/database/dbcore"
 	"github.com/nuomiiiii/lite/database/metricstore"
 	"github.com/nuomiiiii/lite/database/models"
@@ -64,12 +65,18 @@ func CheckPingLossNotifications() {
 		return
 	}
 
-	db := dbcore.GetDBInstance()
+	readDB := dbcore.GetReadDBInstance()
 	var notifications []models.PingLossNotification
-	if err := db.Preload("ClientInfo").Preload("Task").Where("enable = ?", true).Find(&notifications).Error; err != nil {
+	if err := readDB.Preload("Task").Where("enable = ?", true).Find(&notifications).Error; err != nil {
 		log.Printf("Failed to load ping loss notifications: %v", err)
 		return
 	}
+
+	type pendingRuleUpdate struct {
+		id      uint
+		updates map[string]any
+	}
+	var pendingUpdates []pendingRuleUpdate
 
 	now := time.Now().UTC()
 	for _, notification := range notifications {
@@ -115,22 +122,26 @@ func CheckPingLossNotifications() {
 
 		silenced := false
 		if pingLossActionRequiresSend(lossAction) || pingLatencyActionRequiresSend(latencyEval.Action) {
-			silenced = alertsilence.IsSilencedWithDB(db, alertsilence.KindLatency, strconv.FormatUint(uint64(notification.Id), 10), now)
+			silenced = alertsilence.IsSilencedWithDB(readDB, alertsilence.KindLatency, strconv.FormatUint(uint64(notification.Id), 10), now)
+		}
+		lossNeedsSend := pingLossActionRequiresSend(lossAction) && !pingSilenceBlocksSend(silenced, lossAction)
+		latencyNeedsSend := pingLatencyActionRequiresSend(latencyEval.Action) && !pingLatencySilenceBlocksSend(silenced, latencyEval.Action)
+		if (lossNeedsSend || latencyNeedsSend) && notification.ClientInfo.UUID == "" && notification.Client != "" {
+			if client, clientErr := clients.GetClientByUUID(notification.Client); clientErr == nil {
+				notification.ClientInfo = client
+				latencyEval.Notification.ClientInfo = client
+			}
 		}
 		lossSent := true
-		if pingLossActionRequiresSend(lossAction) {
-			if pingSilenceBlocksSend(silenced, lossAction) {
-				lossSent = true
-			} else if err := sendPingLossNotification(notification, lossStats, now, lossAction); err != nil {
+		if lossNeedsSend {
+			if err := sendPingLossNotification(notification, lossStats, now, lossAction); err != nil {
 				lossSent = false
 				log.Printf("Failed to send ping loss notification %d: %v", notification.Id, err)
 			}
 		}
 		latencySent := true
-		if pingLatencyActionRequiresSend(latencyEval.Action) {
-			if pingLatencySilenceBlocksSend(silenced, latencyEval.Action) {
-				latencySent = true
-			} else if err := sendPingLatencyNotification(latencyEval.Notification, latencyStats, now, latencyEval.Action); err != nil {
+		if latencyNeedsSend {
+			if err := sendPingLatencyNotification(latencyEval.Notification, latencyStats, now, latencyEval.Action); err != nil {
 				latencySent = false
 				log.Printf("Failed to send ping latency notification %d: %v", notification.Id, err)
 			}
@@ -140,11 +151,27 @@ func CheckPingLossNotifications() {
 		if len(updates) == 0 {
 			continue
 		}
-		if err := db.Model(&models.PingLossNotification{}).
-			Where("id = ?", notification.Id).
-			Updates(pingHealthSQLUpdates(updates)).Error; err != nil {
-			log.Printf("Failed to update ping loss notification %d: %v", notification.Id, err)
+		pendingUpdates = append(pendingUpdates, pendingRuleUpdate{
+			id:      notification.Id,
+			updates: pingHealthSQLUpdates(updates),
+		})
+	}
+
+	if len(pendingUpdates) == 0 {
+		return
+	}
+	db := dbcore.GetDBInstance()
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		for _, item := range pendingUpdates {
+			if err := tx.Model(&models.PingLossNotification{}).
+				Where("id = ?", item.id).
+				Updates(item.updates).Error; err != nil {
+				log.Printf("Failed to update ping loss notification %d: %v", item.id, err)
+			}
 		}
+		return nil
+	}); err != nil {
+		log.Printf("Failed to commit ping loss notification updates: %v", err)
 	}
 }
 

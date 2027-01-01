@@ -3,7 +3,7 @@ package mcp
 import (
 	"encoding/json"
 	"errors"
-	"net"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,8 +13,11 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/nuomiiiii/lite/database/models"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/utils/requestscheme"
 	"github.com/nuomiiiii/lite/web/api"
 	"github.com/nuomiiiii/lite/web/api/remote"
+	"github.com/nuomiiiii/lite/web/security"
 	"gorm.io/gorm"
 )
 
@@ -22,19 +25,30 @@ var (
 	refreshMu sync.Mutex
 	refreshIn = map[string]*refreshWait{}
 
-	registerMu   sync.Mutex
-	registerHits = map[string][]time.Time{}
-	authorizeMu  sync.Mutex
+	registerMu         sync.Mutex
+	registerHits       = map[string][]time.Time{}
+	authRateMu         sync.Mutex
+	authRateHits       = map[string][]time.Time{}
+	authorizeMu        sync.Mutex
+	pendingAuthOwnerIP = map[string]string{}
+
+	beforeAuthorizeCommitFn func()
 )
 
 const (
-	maxRegisterBodyBytes   = 8 << 10
-	maxClientNameRunes     = 120
-	maxRedirectURICount    = 8
-	maxRedirectURILength   = 512
-	maxRegisterPerIPMinute = 10
-	maxUnusedMCPClients    = 256
-	refreshWaitTimeout     = 20 * time.Second
+	maxRegisterBodyBytes       = 8 << 10
+	maxClientNameRunes         = 120
+	maxRedirectURICount        = 8
+	maxRedirectURILength       = 512
+	maxRegisterPerIPMinute     = 10
+	maxAuthorizePerIPMinute    = 20
+	maxRateLimitIPKeys         = 2048
+	maxPendingAuthPerClient    = 4
+	maxPendingAuthPerIP        = 6
+	maxPendingAuthGlobal       = 64
+	maxPendingUnreadyGlobal    = 16
+	maxUnusedMCPClients        = 256
+	refreshWaitTimeout         = 20 * time.Second
 )
 
 type refreshWait struct {
@@ -67,19 +81,19 @@ func registerPublicRoutes(r gin.IRouter) {
 	g.Any("/oauth", rejectPublicMCP)
 	g.Any("/oauth/*path", dispatchOAuth)
 	g.Any("/mcp", serveMCP)
-	g.Any("/mcp/*path", rejectPublicMCP)
+	g.Any("/mcp/*path", dispatchMCPSubpath)
 }
 
 func dispatchOAuth(c *gin.Context) {
 	switch strings.Trim(c.Param("path"), "/") {
 	case "register":
-		serveRegister(c)
+		serveOAuthEndpoint(c, http.MethodPost, handleRegister)
 	case "authorize":
-		serveAuthorize(c)
+		serveOAuthEndpoint(c, http.MethodGet, handleAuthorize)
 	case "token":
-		serveToken(c)
+		serveOAuthEndpoint(c, http.MethodPost, handleToken)
 	case "revoke":
-		serveRevoke(c)
+		serveOAuthEndpoint(c, http.MethodPost, handleRevoke)
 	default:
 		rejectPublicMCP(c)
 	}
@@ -91,6 +105,8 @@ func serveMCP(c *gin.Context) {
 		handleMCPGet(c)
 	case http.MethodPost:
 		handleMCP(c)
+	case http.MethodDelete:
+		handleMCPDelete(c)
 	case http.MethodOptions:
 		handleMCORS(c)
 	default:
@@ -110,38 +126,15 @@ func hidePublicMCP(c *gin.Context) {
 }
 
 func abortIfMCPDisabled(c *gin.Context) bool {
-	if isMCPEnabled() {
+	if isMCPEnabled() && isRemoteMgmtEnabled() {
 		return false
 	}
 	c.AbortWithStatus(http.StatusNotFound)
 	return true
 }
 
-func isTrustedForwardedProxy(remoteAddr string) bool {
-	host := strings.TrimSpace(remoteAddr)
-	if host == "" {
-		return false
-	}
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.Trim(host, "[]")
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return false
-	}
-	return ip.IsLoopback() || ip.IsPrivate()
-}
-
 func requestIsHTTPS(c *gin.Context) bool {
-	if c.Request.TLS != nil {
-		return true
-	}
-	if !isTrustedForwardedProxy(c.Request.RemoteAddr) {
-		return false
-	}
-	proto := strings.ToLower(strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")))
-	return proto == "https"
+	return c != nil && requestscheme.IsHTTPS(c.Request)
 }
 
 func instanceBase(c *gin.Context) string {
@@ -190,55 +183,13 @@ func wellKnownAuthorizationServer(c *gin.Context) {
 	})
 }
 
-func serveRegister(c *gin.Context) {
+func serveOAuthEndpoint(c *gin.Context, method string, handler gin.HandlerFunc) {
 	if abortIfMCPDisabled(c) {
 		return
 	}
 	switch c.Request.Method {
-	case http.MethodPost:
-		handleRegister(c)
-	case http.MethodOptions:
-		handleMCORS(c)
-	default:
-		c.AbortWithStatus(http.StatusNotFound)
-	}
-}
-
-func serveAuthorize(c *gin.Context) {
-	if abortIfMCPDisabled(c) {
-		return
-	}
-	switch c.Request.Method {
-	case http.MethodGet:
-		handleAuthorize(c)
-	case http.MethodOptions:
-		handleMCORS(c)
-	default:
-		c.AbortWithStatus(http.StatusNotFound)
-	}
-}
-
-func serveToken(c *gin.Context) {
-	if abortIfMCPDisabled(c) {
-		return
-	}
-	switch c.Request.Method {
-	case http.MethodPost:
-		handleToken(c)
-	case http.MethodOptions:
-		handleMCORS(c)
-	default:
-		c.AbortWithStatus(http.StatusNotFound)
-	}
-}
-
-func serveRevoke(c *gin.Context) {
-	if abortIfMCPDisabled(c) {
-		return
-	}
-	switch c.Request.Method {
-	case http.MethodPost:
-		handleRevoke(c)
+	case method:
+		handler(c)
 	case http.MethodOptions:
 		handleMCORS(c)
 	default:
@@ -250,14 +201,20 @@ func handleRegister(c *gin.Context) {
 	if abortIfMCPDisabled(c) {
 		return
 	}
-	applyMCORS(c)
-	c.Header("Cache-Control", "no-store")
-	if !allowMCPRegister(c.ClientIP(), time.Now().UTC()) {
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "temporarily_unavailable"})
+	if !requireAllowedMCPOrigin(c) {
 		return
 	}
-	_ = pruneUnusedMCPClients(database(), time.Now().UTC())
-	if unusedMCPClientCount() >= maxUnusedMCPClients {
+	applyMCORS(c)
+	c.Header("Cache-Control", "no-store")
+	ct := strings.TrimSpace(c.GetHeader("Content-Type"))
+	if ct != "" || strings.TrimSpace(c.GetHeader("Origin")) != "" {
+		mediaType, _, parseErr := mime.ParseMediaType(ct)
+		if parseErr != nil || !strings.EqualFold(mediaType, "application/json") {
+			c.JSON(http.StatusUnsupportedMediaType, gin.H{"error": "invalid_client_metadata"})
+			return
+		}
+	}
+	if !allowMCPRegister(c.ClientIP(), time.Now().UTC()) {
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": "temporarily_unavailable"})
 		return
 	}
@@ -301,18 +258,32 @@ func handleRegister(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
 		return
 	}
-	client := models.MCPClient{
+	var client models.MCPClient
+	authorizeMu.Lock()
+	now := time.Now().UTC()
+	_ = pruneUnusedMCPClients(database(), now)
+	if count := unusedMCPClientCount(); count >= maxUnusedMCPClients {
+		_ = evictOldestUnusedMCPClients(database(), now, int(count-maxUnusedMCPClients+1))
+	}
+	if unusedMCPClientCount() >= maxUnusedMCPClients {
+		authorizeMu.Unlock()
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "temporarily_unavailable"})
+		return
+	}
+	client = models.MCPClient{
 		ClientID:                id,
 		ClientName:              name,
 		RedirectURIs:            encodeJSONList(allowed),
 		TokenEndpointAuthMethod: "none",
-		CreatedAt:               time.Now().UTC(),
+		CreatedAt:               now,
 	}
 	if err := saveClient(client); err != nil {
+		authorizeMu.Unlock()
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "server_error"})
 		return
 	}
-	_ = queueRegisteredClientAuthorization(client, allowed[0], client.CreatedAt)
+	_ = queueRegisteredClientAuthorizationLocked(client, allowed[0], now)
+	authorizeMu.Unlock()
 	c.JSON(http.StatusCreated, gin.H{
 		"client_id":                  client.ClientID,
 		"client_id_issued_at":        client.CreatedAt.Unix(),
@@ -324,26 +295,64 @@ func handleRegister(c *gin.Context) {
 	})
 }
 
-func allowMCPRegister(ip string, now time.Time) bool {
+func normalizeMCPClientIP(ip string) string {
 	ip = strings.TrimSpace(ip)
 	if ip == "" {
-		ip = "unknown"
+		return "unknown"
 	}
+	return ip
+}
+
+func allowMCPRateHit(mu *sync.Mutex, hits map[string][]time.Time, ip string, now time.Time, maxPerMinute int) bool {
+	ip = normalizeMCPClientIP(ip)
 	window := now.Add(-time.Minute)
-	registerMu.Lock()
-	defer registerMu.Unlock()
-	next := registerHits[ip][:0]
-	for _, hit := range registerHits[ip] {
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hits) > maxRateLimitIPKeys/4 {
+		for k, times := range hits {
+			kept := times[:0]
+			for _, hit := range times {
+				if hit.After(window) {
+					kept = append(kept, hit)
+				}
+			}
+			if len(kept) == 0 {
+				delete(hits, k)
+			} else {
+				hits[k] = kept
+			}
+		}
+		if len(hits) >= maxRateLimitIPKeys {
+			for k := range hits {
+				if k != ip {
+					delete(hits, k)
+					if len(hits) < maxRateLimitIPKeys {
+						break
+					}
+				}
+			}
+		}
+	}
+	next := hits[ip][:0]
+	for _, hit := range hits[ip] {
 		if hit.After(window) {
 			next = append(next, hit)
 		}
 	}
-	if len(next) >= maxRegisterPerIPMinute {
-		registerHits[ip] = next
+	if len(next) >= maxPerMinute {
+		hits[ip] = next
 		return false
 	}
-	registerHits[ip] = append(next, now)
+	hits[ip] = append(next, now)
 	return true
+}
+
+func allowMCPRegister(ip string, now time.Time) bool {
+	return allowMCPRateHit(&registerMu, registerHits, ip, now, maxRegisterPerIPMinute)
+}
+
+func allowMCPAuthorize(ip string, now time.Time) bool {
+	return allowMCPRateHit(&authRateMu, authRateHits, ip, now, maxAuthorizePerIPMinute)
 }
 
 func handleAuthorize(c *gin.Context) {
@@ -351,6 +360,10 @@ func handleAuthorize(c *gin.Context) {
 		return
 	}
 	c.Header("Cache-Control", "no-store")
+	if !allowMCPAuthorize(c.ClientIP(), time.Now().UTC()) {
+		c.String(http.StatusTooManyRequests, "temporarily_unavailable")
+		return
+	}
 	query := c.Request.URL.Query()
 	clientID := strings.TrimSpace(query.Get("client_id"))
 	redirectURI := strings.TrimSpace(query.Get("redirect_uri"))
@@ -384,8 +397,11 @@ func handleAuthorize(c *gin.Context) {
 		oauthAuthorizeError(c, redirectURI, query.Get("state"), "invalid_target")
 		return
 	}
+	if beforeAuthorizeCommitFn != nil {
+		beforeAuthorizeCommitFn()
+	}
 	now := time.Now().UTC()
-	req, err := createAuthorizationRequest(models.MCPAuthorizationRequest{
+	req, err := createAuthorizedClientRequestForIP(models.MCPAuthorizationRequest{
 		ClientID:            clientID,
 		RedirectURI:         redirectURI,
 		State:               query.Get("state"),
@@ -396,10 +412,22 @@ func handleAuthorize(c *gin.Context) {
 		Status:              statusPending,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(10 * time.Minute),
-	})
+	}, normalizeMCPClientIP(c.ClientIP()))
 	if err != nil {
+		if errors.Is(err, errUnknownOAuthClient) {
+			c.String(http.StatusBadRequest, "unknown client")
+			return
+		}
+		if errors.Is(err, errInvalidRedirectURI) {
+			c.String(http.StatusBadRequest, "invalid redirect_uri")
+			return
+		}
 		if errors.Is(err, errAuthorizationDenied) {
 			oauthAuthorizeError(c, redirectURI, query.Get("state"), "access_denied")
+			return
+		}
+		if errors.Is(err, errTooManyPendingAuthorizations) {
+			oauthAuthorizeError(c, redirectURI, query.Get("state"), "temporarily_unavailable")
 			return
 		}
 		oauthAuthorizeError(c, redirectURI, query.Get("state"), "server_error")
@@ -408,11 +436,11 @@ func handleAuthorize(c *gin.Context) {
 	c.Redirect(http.StatusFound, "/admin/remote-management/mcp?authorize="+url.QueryEscape(req.ID))
 }
 
-func queueRegisteredClientAuthorization(client models.MCPClient, redirectURI string, now time.Time) error {
+func queueRegisteredClientAuthorizationLocked(client models.MCPClient, redirectURI string, now time.Time) error {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	_, err := createAuthorizationRequest(models.MCPAuthorizationRequest{
+	_, err := createAuthorizationRequestLocked(models.MCPAuthorizationRequest{
 		ClientID:            client.ClientID,
 		RedirectURI:         redirectURI,
 		CodeChallengeMethod: pkceS256,
@@ -420,13 +448,43 @@ func queueRegisteredClientAuthorization(client models.MCPClient, redirectURI str
 		Status:              statusPending,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(10 * time.Minute),
-	})
+	}, "")
 	return err
 }
 
-func createAuthorizationRequest(req models.MCPAuthorizationRequest) (models.MCPAuthorizationRequest, error) {
+func queueRegisteredClientAuthorization(client models.MCPClient, redirectURI string, now time.Time) error {
 	authorizeMu.Lock()
 	defer authorizeMu.Unlock()
+	return queueRegisteredClientAuthorizationLocked(client, redirectURI, now)
+}
+
+func createAuthorizedClientRequestForIP(req models.MCPAuthorizationRequest, clientIP string) (models.MCPAuthorizationRequest, error) {
+	authorizeMu.Lock()
+	defer authorizeMu.Unlock()
+	client, err := loadClient(req.ClientID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return models.MCPAuthorizationRequest{}, errUnknownOAuthClient
+		}
+		return models.MCPAuthorizationRequest{}, err
+	}
+	if !exactRedirectMatch(splitJSONList(client.RedirectURIs), req.RedirectURI) {
+		return models.MCPAuthorizationRequest{}, errInvalidRedirectURI
+	}
+	return createAuthorizationRequestLocked(req, clientIP)
+}
+
+func createAuthorizationRequest(req models.MCPAuthorizationRequest) (models.MCPAuthorizationRequest, error) {
+	return createAuthorizationRequestForIP(req, "")
+}
+
+func createAuthorizationRequestForIP(req models.MCPAuthorizationRequest, clientIP string) (models.MCPAuthorizationRequest, error) {
+	authorizeMu.Lock()
+	defer authorizeMu.Unlock()
+	return createAuthorizationRequestLocked(req, clientIP)
+}
+
+func createAuthorizationRequestLocked(req models.MCPAuthorizationRequest, clientIP string) (models.MCPAuthorizationRequest, error) {
 	denied, err := clientHasDeniedAuthorization(req.ClientID)
 	if err != nil {
 		return models.MCPAuthorizationRequest{}, err
@@ -455,11 +513,15 @@ func createAuthorizationRequest(req models.MCPAuthorizationRequest) (models.MCPA
 			return existing, nil
 		}
 	}
-	if strings.TrimSpace(req.CodeChallenge) != "" {
+	isReadyReq := strings.TrimSpace(req.CodeChallenge) != ""
+	if isReadyReq {
 		for i := range pending {
 			existing := pending[i]
 			if !existing.ExpiresAt.After(now) || strings.TrimSpace(existing.CodeChallenge) != "" {
 				continue
+			}
+			if err := trimPendingAuthorizationsLocked(now, true, clientIP); err != nil {
+				return models.MCPAuthorizationRequest{}, err
 			}
 			updates := map[string]any{
 				"redirect_uri":          req.RedirectURI,
@@ -468,6 +530,7 @@ func createAuthorizationRequest(req models.MCPAuthorizationRequest) (models.MCPA
 				"code_challenge_method": req.CodeChallengeMethod,
 				"resource":              req.Resource,
 				"scope":                 req.Scope,
+				"created_at":            now,
 				"expires_at":            req.ExpiresAt,
 			}
 			if err := database().Model(&existing).Updates(updates).Error; err != nil {
@@ -479,9 +542,23 @@ func createAuthorizationRequest(req models.MCPAuthorizationRequest) (models.MCPA
 			existing.CodeChallengeMethod = req.CodeChallengeMethod
 			existing.Resource = req.Resource
 			existing.Scope = req.Scope
+			existing.CreatedAt = now
 			existing.ExpiresAt = req.ExpiresAt
+			recordPendingAuthOwnerLocked(existing.ID, clientIP)
 			return existing, nil
 		}
+	}
+	activeForClient := 0
+	for _, existing := range pending {
+		if existing.ExpiresAt.After(now) {
+			activeForClient++
+		}
+	}
+	if activeForClient >= maxPendingAuthPerClient {
+		return models.MCPAuthorizationRequest{}, errTooManyPendingAuthorizations
+	}
+	if err := trimPendingAuthorizationsLocked(now, isReadyReq, clientIP); err != nil {
+		return models.MCPAuthorizationRequest{}, err
 	}
 	if req.ID == "" {
 		id, err := newID("ar_")
@@ -496,7 +573,129 @@ func createAuthorizationRequest(req models.MCPAuthorizationRequest) (models.MCPA
 	if err := database().Create(&req).Error; err != nil {
 		return models.MCPAuthorizationRequest{}, err
 	}
+	if isReadyReq {
+		recordPendingAuthOwnerLocked(req.ID, clientIP)
+	}
 	return req, nil
+}
+
+func pendingAuthOwnerKeyLocked(req models.MCPAuthorizationRequest) string {
+	if ip := pendingAuthOwnerIP[req.ID]; ip != "" {
+		return "ip:" + ip
+	}
+	return "client:" + req.ClientID
+}
+
+func recordPendingAuthOwnerLocked(reqID, clientIP string) {
+	clientIP = strings.TrimSpace(clientIP)
+	if reqID == "" || clientIP == "" {
+		return
+	}
+	pendingAuthOwnerIP[reqID] = clientIP
+}
+
+func trimPendingAuthorizationsLocked(now time.Time, ready bool, clientIP string) error {
+	condition := "status = ? AND expires_at > ? AND code_challenge = ''"
+	globalLimit := maxPendingUnreadyGlobal
+	if ready {
+		condition = "status = ? AND expires_at > ? AND code_challenge != ''"
+		globalLimit = maxPendingAuthGlobal
+	}
+	var rows []models.MCPAuthorizationRequest
+	if err := database().Where(condition, statusPending, now).
+		Order("created_at ASC, id ASC").Find(&rows).Error; err != nil {
+		return err
+	}
+	if ready {
+		live := make(map[string]struct{}, len(rows))
+		for _, row := range rows {
+			live[row.ID] = struct{}{}
+		}
+		for id := range pendingAuthOwnerIP {
+			if _, ok := live[id]; !ok {
+				delete(pendingAuthOwnerIP, id)
+			}
+		}
+	}
+
+	dropped := make([]bool, len(rows))
+	var dropIDs []string
+	remaining := len(rows)
+
+	if ready {
+		clientIP = strings.TrimSpace(clientIP)
+		if clientIP != "" {
+			reqOwner := "ip:" + clientIP
+			ownerIndices := make([]int, 0, maxPendingAuthPerIP+1)
+			for i, row := range rows {
+				if pendingAuthOwnerKeyLocked(row) == reqOwner {
+					ownerIndices = append(ownerIndices, i)
+				}
+			}
+			if len(ownerIndices) >= maxPendingAuthPerIP {
+				excess := len(ownerIndices) - maxPendingAuthPerIP + 1
+				for i := 0; i < excess; i++ {
+					idx := ownerIndices[i]
+					dropped[idx] = true
+					dropIDs = append(dropIDs, rows[idx].ID)
+					remaining--
+				}
+			}
+		}
+		if remaining >= globalLimit {
+			ownerCounts := make(map[string]int, remaining)
+			rowOwners := make([]string, len(rows))
+			for i, row := range rows {
+				if dropped[i] {
+					continue
+				}
+				owner := pendingAuthOwnerKeyLocked(row)
+				rowOwners[i] = owner
+				ownerCounts[owner]++
+			}
+			need := remaining - globalLimit + 1
+			for step := 0; step < need; step++ {
+				maxCount := 0
+				for _, count := range ownerCounts {
+					if count > maxCount {
+						maxCount = count
+					}
+				}
+				if maxCount == 0 {
+					break
+				}
+				for i, row := range rows {
+					if dropped[i] {
+						continue
+					}
+					owner := rowOwners[i]
+					if ownerCounts[owner] == maxCount {
+						dropped[i] = true
+						dropIDs = append(dropIDs, row.ID)
+						ownerCounts[owner]--
+						remaining--
+						break
+					}
+				}
+			}
+		}
+	} else if remaining >= globalLimit {
+		need := remaining - globalLimit + 1
+		for i := 0; i < need; i++ {
+			dropIDs = append(dropIDs, rows[i].ID)
+		}
+	}
+
+	if len(dropIDs) == 0 {
+		return nil
+	}
+	if err := database().Where("id IN ?", dropIDs).Delete(&models.MCPAuthorizationRequest{}).Error; err != nil {
+		return err
+	}
+	for _, id := range dropIDs {
+		delete(pendingAuthOwnerIP, id)
+	}
+	return nil
 }
 
 func sameAuthorizationIdentity(a, b models.MCPAuthorizationRequest) bool {
@@ -512,7 +711,12 @@ func authorizationRequestReady(req models.MCPAuthorizationRequest) bool {
 	return strings.TrimSpace(req.CodeChallenge) != ""
 }
 
-var errAuthorizationDenied = errors.New("authorization denied")
+var (
+	errAuthorizationDenied          = errors.New("authorization denied")
+	errTooManyPendingAuthorizations = errors.New("too many pending authorizations")
+	errUnknownOAuthClient           = errors.New("unknown client")
+	errInvalidRedirectURI           = errors.New("invalid redirect_uri")
+)
 
 func clientHasDeniedAuthorization(clientID string) (bool, error) {
 	clientID = strings.TrimSpace(clientID)
@@ -545,6 +749,9 @@ func oauthAuthorizeError(c *gin.Context, redirectURI, state, code string) {
 
 func handleToken(c *gin.Context) {
 	if abortIfMCPDisabled(c) {
+		return
+	}
+	if !requireAllowedMCPOrigin(c) {
 		return
 	}
 	applyMCORS(c)
@@ -869,6 +1076,9 @@ func handleRevoke(c *gin.Context) {
 	if abortIfMCPDisabled(c) {
 		return
 	}
+	if !requireAllowedMCPOrigin(c) {
+		return
+	}
 	applyMCORS(c)
 	c.Header("Cache-Control", "no-store")
 	values := tokenForm(c)
@@ -917,7 +1127,7 @@ func lookupAccess(plain string, now time.Time) (models.MCPToken, models.MCPLease
 	return token, lease, err
 }
 
-func issueAuthorizationCode(lease models.MCPLease, req models.MCPAuthorizationRequest, now time.Time) (string, error) {
+func issueAuthorizationCodeTx(db *gorm.DB, lease models.MCPLease, req models.MCPAuthorizationRequest, now time.Time) (string, error) {
 	plain, hash, err := newOpaqueToken(tokenPrefixCode)
 	if err != nil {
 		return "", err
@@ -935,20 +1145,80 @@ func issueAuthorizationCode(lease models.MCPLease, req models.MCPAuthorizationRe
 		ExpiresAt:           now.Add(AuthCodeTTL),
 		CreatedAt:           now,
 	}
-	if err := database().Create(&token).Error; err != nil {
+	if err := db.Create(&token).Error; err != nil {
 		return "", err
 	}
 	return plain, nil
 }
 
-func applyMCORS(c *gin.Context) {
+func mcpOriginAllowed(c *gin.Context) bool {
+	if c == nil || c.Request == nil {
+		return false
+	}
 	origin := strings.TrimSpace(c.GetHeader("Origin"))
 	if origin == "" {
+		return true
+	}
+	if strings.EqualFold(origin, "null") {
+		return false
+	}
+	if security.RemoteOriginAllowed(c.Request) {
+		return true
+	}
+	allowed, err := config.GetAs[string](config.CorsAllowedOriginsKey, "")
+	if err != nil || strings.TrimSpace(allowed) == "" {
+		return false
+	}
+	return explicitMCPOriginAllowed(origin, allowed)
+}
+
+func explicitMCPOriginAllowed(origin, rawAllowlist string) bool {
+	parsedOrigin, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || parsedOrigin.Scheme == "" || parsedOrigin.Host == "" {
+		return false
+	}
+	normOrigin := strings.ToLower(parsedOrigin.Scheme) + "://" + strings.ToLower(parsedOrigin.Host)
+	originHost := strings.ToLower(parsedOrigin.Host)
+	for _, entry := range security.SplitAllowlist(rawAllowlist) {
+		if entry == "*" {
+			continue
+		}
+		if strings.Contains(entry, "://") {
+			parsedEntry, err := url.Parse(entry)
+			if err != nil || parsedEntry.Scheme == "" || parsedEntry.Host == "" {
+				continue
+			}
+			normEntry := strings.ToLower(parsedEntry.Scheme) + "://" + strings.ToLower(parsedEntry.Host)
+			if normEntry == normOrigin {
+				return true
+			}
+			continue
+		}
+		if strings.EqualFold(entry, originHost) {
+			return true
+		}
+	}
+	return false
+}
+
+func requireAllowedMCPOrigin(c *gin.Context) bool {
+	if mcpOriginAllowed(c) {
+		return true
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusForbidden, gin.H{"error": "invalid_origin", "error_description": "origin is not allowed"})
+	c.Abort()
+	return false
+}
+
+func applyMCORS(c *gin.Context) {
+	origin := strings.TrimSpace(c.GetHeader("Origin"))
+	if origin == "" || !mcpOriginAllowed(c) {
 		return
 	}
 	c.Header("Access-Control-Allow-Origin", origin)
 	c.Header("Vary", "Origin")
-	c.Header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	c.Header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 	c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type, MCP-Protocol-Version, Mcp-Session-Id, Last-Event-ID, Accept")
 	c.Header("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate")
 	c.Header("Access-Control-Max-Age", "600")
@@ -956,6 +1226,9 @@ func applyMCORS(c *gin.Context) {
 
 func handleMCORS(c *gin.Context) {
 	if abortIfMCPDisabled(c) {
+		return
+	}
+	if !requireAllowedMCPOrigin(c) {
 		return
 	}
 	applyMCORS(c)
@@ -1021,29 +1294,47 @@ func siteAPIKey(c *gin.Context) bool {
 	return api.IsSiteAPIKey(header)
 }
 
-func handleMCPGet(c *gin.Context) {
+func authenticateMCPBearer(c *gin.Context) (models.MCPLease, bool) {
 	if abortIfMCPDisabled(c) {
-		return
+		return models.MCPLease{}, false
+	}
+	if !requireAllowedMCPOrigin(c) {
+		return models.MCPLease{}, false
+	}
+	applyMCORS(c)
+	c.Header("Cache-Control", "no-store")
+	if siteAPIKey(c) {
+		mcpChallenge(c, "invalid_token", ErrAPIKeyForbidden.Error())
+		return models.MCPLease{}, false
 	}
 	plain := bearerToken(c)
 	if plain == "" {
 		mcpChallenge(c, "invalid_token", "MCP access token is required")
-		return
+		return models.MCPLease{}, false
 	}
-	if siteAPIKey(c) {
-		mcpChallenge(c, "invalid_token", ErrAPIKeyForbidden.Error())
-		return
-	}
-	now := time.Now().UTC()
-	if _, _, err := lookupAccess(plain, now); err != nil {
+	_, lease, err := lookupAccess(plain, time.Now().UTC())
+	if err != nil {
 		mcpChallenge(c, "invalid_token", "MCP access token is invalid or expired")
-		return
+		return models.MCPLease{}, false
 	}
-	if !remote.RemoteManagementEnabled() {
+	if !isRemoteMgmtEnabled() {
 		mcpChallenge(c, "invalid_token", ErrRemoteDisabled.Error())
+		return models.MCPLease{}, false
+	}
+	return lease, true
+}
+
+func handleMCPGet(c *gin.Context) {
+	if _, ok := authenticateMCPBearer(c); !ok {
 		return
 	}
-	applyMCORS(c)
-	c.Header("Allow", "POST, OPTIONS")
+	c.Header("Allow", "POST, DELETE, OPTIONS")
 	c.Status(http.StatusMethodNotAllowed)
+}
+
+func handleMCPDelete(c *gin.Context) {
+	if _, ok := authenticateMCPBearer(c); !ok {
+		return
+	}
+	c.Status(http.StatusNoContent)
 }

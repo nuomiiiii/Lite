@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"time"
 )
 
 // MaintenanceAction identifies the backend-specific operation used to reclaim
@@ -108,6 +109,30 @@ func (s *Store) SQLiteFiles(ctx context.Context) (SQLiteFileSizes, error) {
 	return s.sqliteFileSizes(ctx)
 }
 
+// drainSQLiteReadPool drops idle read-pool connections and waits briefly for
+// any in-flight s.readDB queries to finish while the caller holds s.mu.Lock()
+// (so no new queries can enter via ensureOpen). The returned cleanup restores
+// the configured idle pool size.
+func (s *Store) drainSQLiteReadPool(ctx context.Context) func() {
+	if s.readDB == nil {
+		return func() {}
+	}
+	s.readDB.SetMaxIdleConns(0)
+	deadline := time.Now().Add(5 * time.Second)
+	for s.readDB.Stats().InUse > 0 && time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			goto done
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+done:
+	restoreIdle := s.cfg.SQLite.ReadPoolSize
+	return func() {
+		s.readDB.SetMaxIdleConns(restoreIdle)
+	}
+}
+
 // CheckpointWAL copies committed SQLite WAL pages into the main database and
 // truncates the sidecar without rewriting the database. Other backends have no
 // local WAL sidecar, so this is a no-op for them.
@@ -115,14 +140,15 @@ func (s *Store) CheckpointWAL(ctx context.Context) error {
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed || s.db == nil {
 		return ErrClosed
 	}
 	if s.cfg.Driver != DriverSQLite {
 		return nil
 	}
+	defer s.drainSQLiteReadPool(ctx)()
 	return sqliteCheckpoint(ctx, s.db)
 }
 
@@ -137,32 +163,48 @@ func (s *Store) ReclaimSpace(ctx context.Context) error {
 	defer s.maintenanceMu.Unlock()
 
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	if s.closed || s.db == nil {
+		s.mu.RUnlock()
 		return ErrClosed
 	}
 	if _, err := s.cleanupOrphanedMetricData(ctx); err != nil {
+		s.mu.RUnlock()
 		return err
 	}
 	if s.sqliteStorageV4 {
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
+			s.mu.RUnlock()
 			return fmt.Errorf("metric: begin SQLite V4 reclaim seal: %w", err)
 		}
-		defer func() { _ = tx.Rollback() }()
 		if _, err := s.sealSQLiteV4PointsTx(ctx, tx, "", math.MaxInt64, 0, 0); err != nil {
+			_ = tx.Rollback()
+			s.mu.RUnlock()
 			return fmt.Errorf("metric: seal SQLite V4 points before reclaim: %w", err)
 		}
 		if _, err := s.sealAllSQLiteV4RollupsTx(ctx, tx, 0, 0); err != nil {
+			_ = tx.Rollback()
+			s.mu.RUnlock()
 			return fmt.Errorf("metric: seal SQLite V4 rollups before reclaim: %w", err)
 		}
 		if err := tx.Commit(); err != nil {
+			s.mu.RUnlock()
 			return fmt.Errorf("metric: commit SQLite V4 reclaim seal: %w", err)
 		}
 	}
 
 	switch s.cfg.Driver {
 	case DriverSQLite:
+		// Upgrade from RLock to exclusive Lock and drain the read-only pool so
+		// no concurrent WAL read-marks block wal_checkpoint(TRUNCATE) or VACUUM
+		// with SQLITE_BUSY.
+		s.mu.RUnlock()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed || s.db == nil {
+			return ErrClosed
+		}
+		defer s.drainSQLiteReadPool(ctx)()
 		if err := sqliteCheckpoint(ctx, s.db); err != nil {
 			return err
 		}
@@ -179,12 +221,14 @@ func (s *Store) ReclaimSpace(ctx context.Context) error {
 		}
 		return sqliteCheckpoint(ctx, s.db)
 	case DriverMySQL:
+		defer s.mu.RUnlock()
 		query, err := managedReclaimQuery(s.cfg.Driver, s.tables)
 		if err != nil {
 			return err
 		}
 		return s.optimizeMySQLTables(ctx, query)
 	case DriverPostgreSQL:
+		defer s.mu.RUnlock()
 		query, err := managedReclaimQuery(s.cfg.Driver, s.tables)
 		if err != nil {
 			return err
@@ -194,6 +238,7 @@ func (s *Store) ReclaimSpace(ctx context.Context) error {
 		}
 		return nil
 	default:
+		s.mu.RUnlock()
 		return fmt.Errorf("%w: unsupported driver %q", ErrInvalidArgument, s.cfg.Driver)
 	}
 }

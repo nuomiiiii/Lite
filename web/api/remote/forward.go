@@ -27,11 +27,11 @@ func forwardSession(session *remoteSession) {
 	auditlog.Event(session.RequesterIP, session.UserUUID, "terminal", "audit.remote_open", map[string]string{"name": clients.DisplayName(session.UUID)})
 	errCh := make(chan error, 2)
 	setAlive := func(connection *websocket.Conn, browserHop bool) {
-		_ = connection.SetReadDeadline(time.Now().Add(remoteIdleTimeout))
+		_ = connection.SetReadDeadline(time.Now().Add(currentRemoteIdleTimeout()))
 		connection.SetPongHandler(func(string) error {
 			now := time.Now()
 			session.recordHopTraffic(browserHop, now)
-			return connection.SetReadDeadline(now.Add(remoteIdleTimeout))
+			return connection.SetReadDeadline(now.Add(currentRemoteIdleTimeout()))
 		})
 	}
 	setAlive(browser, true)
@@ -42,9 +42,13 @@ func forwardSession(session *remoteSession) {
 			if err == nil {
 				now := time.Now()
 				session.recordHopTraffic(browserSource, now)
-				_ = source.SetReadDeadline(now.Add(remoteIdleTimeout))
-				if browserSource && isRemoteHeartbeat(messageType, data) {
-					continue
+				_ = source.SetReadDeadline(now.Add(currentRemoteIdleTimeout()))
+				if isRemoteHeartbeat(messageType, data) {
+					if browserSource {
+						continue
+					}
+				} else if browserSource {
+					session.recordUserActivity(now)
 				}
 				if auditFileWrites {
 					if detail := fileOperationAuditDetail(data); detail != "" {
@@ -81,7 +85,7 @@ func forwardSession(session *remoteSession) {
 		case <-timer.C:
 			waiting = false
 		case now := <-pingTicker.C:
-			if !loginStillValid(session.UserUUID, session.LoginSession) {
+			if !loginStillValid(session.UserUUID, session.LoginSession) || session.stale(now) {
 				waiting = false
 				continue
 			}

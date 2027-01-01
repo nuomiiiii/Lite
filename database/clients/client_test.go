@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/nuomiiiii/lite/database/billing"
 	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/pkg/expiry"
+	v2 "github.com/nuomiiiii/lite/protocol/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
@@ -882,4 +884,26 @@ func TestSaveClientMatchExpiredAtParsesJSONStrings(t *testing.T) {
 		require.NotNil(t, client.ExpiredAt)
 		assert.True(t, client.ExpiredAt.UTC().Equal(expired), "got %s want %s", client.ExpiredAt.UTC(), expired)
 	})
+}
+
+func TestReportVerifyRejectsNaNInfAndGPUAverageOverflow(t *testing.T) {
+	require.NoError(t, ReportVerify(v2.Report{
+		CPU:  v2.CPUReport{Usage: 50},
+		Load: v2.LoadReport{Load1: 2.5},
+		GPU:  &v2.GPUDetailReport{AverageUsage: 75},
+	}))
+
+	for _, bad := range []v2.Report{
+		{CPU: v2.CPUReport{Usage: math.NaN()}},
+		{CPU: v2.CPUReport{Usage: math.Inf(1)}},
+		{Load: v2.LoadReport{Load1: math.NaN()}},
+		{Load: v2.LoadReport{Load1: math.Inf(-1)}},
+		{GPU: &v2.GPUDetailReport{AverageUsage: 1e308}},
+		{GPU: &v2.GPUDetailReport{AverageUsage: -1}},
+		{GPU: &v2.GPUDetailReport{AverageUsage: 101}},
+		{GPU: &v2.GPUDetailReport{AverageUsage: math.NaN()}},
+		{GPU: &v2.GPUDetailReport{AverageUsage: math.Inf(1)}},
+	} {
+		require.Error(t, ReportVerify(bad), "expected ReportVerify to reject %#v", bad)
+	}
 }

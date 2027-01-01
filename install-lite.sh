@@ -141,7 +141,7 @@ show_banner() {
     fi
     clear 2>/dev/null || true
     echo "=============================================================="
-    echo "            轻量.Lite Monitoring System Installer"
+    echo "            Lite Monitoring System Installer"
     echo "       https://github.com/nuomiiiii/lite"
     echo "=============================================================="
     echo
@@ -361,6 +361,66 @@ download_stdout() {
     fi
 }
 
+is_valid_snapshot_tag() {
+    tag="$1"
+    case "$tag" in
+        Snapshot-*)
+            suffix="${tag#Snapshot-}"
+            case "$suffix" in
+                ""|*[!0-9]*) return 1 ;;
+                *) return 0 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+verify_binary_checksum() {
+    download_url="$1"
+    file_path="$2"
+    file_name="$3"
+
+    sums_url="${download_url%/*}/SHA256SUMS"
+    sums_tmp=$(mktemp /tmp/lite-sums.XXXXXX) || {
+        log_error "无法创建校验和临时文件"
+        return 1
+    }
+    if ! download_file "$sums_url" "$sums_tmp"; then
+        rm -f "$sums_tmp"
+        log_error "下载 SHA256SUMS 失败: $sums_url"
+        return 1
+    fi
+
+    expected=$(awk -v target="$file_name" '$2 == target || $2 == ("*" target) { print tolower($1); exit }' "$sums_tmp")
+    rm -f "$sums_tmp"
+    case "$expected" in
+        ""|*[!0-9a-f]*)
+            log_error "SHA256SUMS 中未找到有效的 ${file_name} 校验值"
+            return 1
+            ;;
+    esac
+    if [ "${#expected}" -ne 64 ]; then
+        log_error "SHA256SUMS 中 ${file_name} 的校验值长度无效"
+        return 1
+    fi
+
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$file_path" | awk '{print tolower($1)}')
+    elif command -v openssl >/dev/null 2>&1; then
+        actual=$(openssl dgst -sha256 "$file_path" | awk '{print tolower($NF)}')
+    else
+        log_error "未找到 sha256sum 或 openssl，无法校验二进制完整性"
+        return 1
+    fi
+
+    if [ "$actual" != "$expected" ]; then
+        log_error "二进制 SHA-256 校验失败: 期望 ${expected}，实际 ${actual}"
+        return 1
+    fi
+    log_success "SHA-256 完整性校验通过 (${file_name})"
+    return 0
+}
+
 get_download_url() {
     arch="$1"
     file_name="Lite-linux-${arch}"
@@ -368,8 +428,8 @@ get_download_url() {
     if [ "$CHANNEL" = "snapshot" ]; then
         log_info "获取最新 snapshot 版本..." >&2
         latest_snapshot=$(download_stdout "https://api.github.com/repos/${REPO}/releases" | grep '"tag_name"' | grep 'Snapshot-' | head -n 1 | sed -e 's/.*"tag_name": *"//' -e 's/".*//')
-        if [ -z "$latest_snapshot" ]; then
-            log_error "未找到 snapshot 版本" >&2
+        if [ -z "$latest_snapshot" ] || ! is_valid_snapshot_tag "$latest_snapshot"; then
+            log_error "未找到有效的 snapshot 版本" >&2
             return 1
         fi
         log_info "最新 snapshot 版本: $latest_snapshot" >&2
@@ -385,6 +445,7 @@ write_env_file() {
     cat > "$ENV_FILE" << EOF
 LISTEN_PORT=${port}
 EOF
+    chmod 600 "$ENV_FILE"
 }
 
 read_listen_port() {
@@ -432,7 +493,7 @@ create_systemd_service() {
     service_file=$(systemd_unit_file)
     cat > "$service_file" << EOF
 [Unit]
-Description=轻量.Lite Service
+Description=Lite Service
 After=network.target
 
 [Service]
@@ -545,7 +606,7 @@ show_access_info() {
 
 ask_listen_port() {
     while true; do
-        input_port=$(ui_input "监听端口" "请输入 轻量.Lite 的监听端口 (1-65535)：" "$DEFAULT_PORT")
+        input_port=$(ui_input "监听端口" "请输入 Lite 的监听端口 (1-65535)：" "$DEFAULT_PORT")
         if [ $? -ne 0 ]; then
             log_info "安装已取消"
             return 1
@@ -573,7 +634,7 @@ install_binary() {
     log_step "开始二进制安装..."
 
     if is_installed; then
-        ui_msgbox "提示" "轻量.Lite 已安装。\n如需升级，请使用主菜单中的升级选项。"
+        ui_msgbox "提示" "Lite 已安装。\n如需升级，请使用主菜单中的升级选项。"
         return
     fi
 
@@ -599,18 +660,34 @@ install_binary() {
         return 1
     }
 
-    log_step "下载 轻量.Lite 二进制文件..."
+    log_step "下载 Lite 二进制文件..."
     log_info "URL: $download_url"
-    if ! download_file "$download_url" "$BINARY_PATH"; then
+    tmp_bin=$(mktemp /tmp/lite-download.XXXXXX) || {
+        ui_msgbox "错误" "无法创建下载临时文件。"
+        return 1
+    }
+    if ! download_file "$download_url" "$tmp_bin"; then
+        rm -f "$tmp_bin"
         ui_msgbox "错误" "下载失败，请检查网络连接。"
         return 1
     fi
 
-    chmod +x "$BINARY_PATH"
-    log_success "轻量.Lite 二进制文件安装完成: $BINARY_PATH"
+    if ! verify_binary_checksum "$download_url" "$tmp_bin" "Lite-linux-${arch}"; then
+        rm -f "$tmp_bin"
+        ui_msgbox "错误" "二进制 SHA-256 校验失败，已中止安装。"
+        return 1
+    fi
+
+    chmod 755 "$tmp_bin"
+    if ! mv -f "$tmp_bin" "$BINARY_PATH"; then
+        rm -f "$tmp_bin"
+        ui_msgbox "错误" "写入二进制文件失败: $BINARY_PATH"
+        return 1
+    fi
+    log_success "Lite 二进制文件安装完成: $BINARY_PATH"
 
     if ! service_available; then
-        ui_msgbox "安装完成" "警告：未检测到 systemd 或 OpenWrt procd，已跳过服务创建。\n\n您可以手动运行 轻量.Lite：\n    $BINARY_PATH server -l 0.0.0.0:$LISTEN_PORT"
+        ui_msgbox "安装完成" "警告：未检测到 systemd 或 OpenWrt procd，已跳过服务创建。\n\n您可以手动运行 Lite：\n    $BINARY_PATH server -l 0.0.0.0:$LISTEN_PORT"
         return
     fi
 
@@ -619,30 +696,37 @@ install_binary() {
     service_ctl start
 
     if wait_for_service_active; then
-        log_success "轻量.Lite 服务启动成功"
+        log_success "Lite 服务启动成功"
         show_access_info "$LISTEN_PORT"
     else
-        ui_msgbox "错误" "轻量.Lite 服务启动失败。请查看系统日志。"
+        ui_msgbox "错误" "Lite 服务启动失败。请查看系统日志。"
         return 1
     fi
 }
 
 restore_upgrade_backup() {
     rm -f "$download_path"
-    if ! cp "$backup_path" "$BINARY_PATH"; then
+    service_ctl stop >/dev/null 2>&1 || true
+    restore_tmp="${BINARY_PATH}.restore.$$"
+    if ! cp "$backup_path" "$restore_tmp"; then
+        rm -f "$restore_tmp"
         log_error "恢复原二进制文件失败: $backup_path"
         return 1
     fi
-    chmod +x "$BINARY_PATH" || return 1
+    if ! chmod 755 "$restore_tmp" || ! mv -f "$restore_tmp" "$BINARY_PATH"; then
+        rm -f "$restore_tmp"
+        log_error "原子替换原二进制文件失败: $BINARY_PATH"
+        return 1
+    fi
     service_ctl start || return 1
     wait_for_service_active
 }
 
 upgrade_lite() {
-    log_step "升级 轻量.Lite..."
+    log_step "升级 Lite..."
 
     if ! is_installed; then
-        ui_msgbox "错误" "轻量.Lite 未安装。请先安装它。"
+        ui_msgbox "错误" "Lite 未安装。请先安装它。"
         return 1
     fi
 
@@ -653,12 +737,49 @@ upgrade_lite() {
 
     select_channel
 
-    log_step "停止 轻量.Lite 服务..."
+    arch=$(detect_arch)
+    if [ $? -ne 0 ] || [ -z "$arch" ]; then
+        log_error "检测系统架构失败，升级已取消"
+        ui_msgbox "错误" "检测系统架构失败，升级已取消，原服务未受影响。"
+        return 1
+    fi
+
+    download_url=$(get_download_url "$arch")
+    if [ $? -ne 0 ] || [ -z "$download_url" ]; then
+        log_error "获取下载链接失败，升级已取消"
+        ui_msgbox "错误" "获取下载链接失败，升级已取消，原服务未受影响。"
+        return 1
+    fi
+
+    download_path=$(mktemp /tmp/lite-download.XXXXXX)
+    if [ $? -ne 0 ] || [ -z "$download_path" ]; then
+        log_error "创建下载临时文件失败，升级已取消"
+        ui_msgbox "错误" "无法创建下载临时文件，升级已取消，原服务未受影响。"
+        return 1
+    fi
+
+    log_step "下载最新版本..."
+    if ! download_file "$download_url" "$download_path"; then
+        rm -f "$download_path"
+        log_error "下载失败，升级已取消"
+        ui_msgbox "错误" "下载失败，升级已取消，原服务未受影响。"
+        return 1
+    fi
+
+    if ! verify_binary_checksum "$download_url" "$download_path" "Lite-linux-${arch}"; then
+        rm -f "$download_path"
+        log_error "SHA-256 校验失败，升级已取消"
+        ui_msgbox "错误" "新版本 SHA-256 校验失败，升级已取消，原服务未受影响。"
+        return 1
+    fi
+
+    log_step "停止 Lite 服务..."
     if ! service_ctl stop; then
+        rm -f "$download_path"
         if service_ctl start && wait_for_service_active; then
-            ui_msgbox "错误" "停止 轻量.Lite 服务失败，升级已取消并已确认原服务正常运行。"
+            ui_msgbox "错误" "停止 Lite 服务失败，升级已取消并已确认原服务正常运行。"
         else
-            ui_msgbox "错误" "停止 轻量.Lite 服务失败，升级已取消，但原服务状态异常，请检查服务日志。"
+            ui_msgbox "错误" "停止 Lite 服务失败，升级已取消，但原服务状态异常，请检查服务日志。"
         fi
         return 1
     fi
@@ -669,6 +790,7 @@ upgrade_lite() {
         backup_path="${backup_path}.$$"
     fi
     if ! cp "$BINARY_PATH" "$backup_path"; then
+        rm -f "$download_path"
         log_error "备份当前二进制文件失败，升级已取消"
         if service_ctl start && wait_for_service_active; then
             ui_msgbox "错误" "备份当前版本失败，升级已取消并已重新启动原服务。"
@@ -678,51 +800,7 @@ upgrade_lite() {
         return 1
     fi
 
-    download_path=$(mktemp /tmp/lite-download.XXXXXX)
-    if [ $? -ne 0 ] || [ -z "$download_path" ]; then
-        log_error "创建下载临时文件失败，升级已取消"
-        if service_ctl start && wait_for_service_active; then
-            ui_msgbox "错误" "无法创建下载临时文件，升级已取消并已重新启动原服务。"
-        else
-            ui_msgbox "错误" "无法创建下载临时文件，升级已取消，但原服务未能重新启动，请检查服务日志。"
-        fi
-        return 1
-    fi
-
-    arch=$(detect_arch)
-    if [ $? -ne 0 ] || [ -z "$arch" ]; then
-        log_error "检测系统架构失败，正在从本次备份恢复"
-        if restore_upgrade_backup; then
-            ui_msgbox "错误" "检测系统架构失败，已从本次备份恢复。"
-        else
-            ui_msgbox "错误" "检测系统架构失败，且原版本恢复后未能正常运行，请检查服务日志。"
-        fi
-        return 1
-    fi
-
-    download_url=$(get_download_url "$arch")
-    if [ $? -ne 0 ] || [ -z "$download_url" ]; then
-        log_error "获取下载链接失败，正在从备份恢复"
-        if restore_upgrade_backup; then
-            ui_msgbox "错误" "获取下载链接失败，已从本次备份恢复。"
-        else
-            ui_msgbox "错误" "获取下载链接失败，且原版本恢复后未能正常运行，请检查服务日志。"
-        fi
-        return 1
-    fi
-
-    log_step "下载最新版本..."
-    if ! download_file "$download_url" "$download_path"; then
-        log_error "下载失败，正在从备份恢复"
-        if restore_upgrade_backup; then
-            ui_msgbox "错误" "下载失败，已从本次备份恢复。"
-        else
-            ui_msgbox "错误" "下载失败，且原版本恢复后未能正常运行，请检查服务日志。"
-        fi
-        return 1
-    fi
-
-    if ! chmod +x "$download_path" || ! mv -f "$download_path" "$BINARY_PATH"; then
+    if ! chmod 755 "$download_path" || ! mv -f "$download_path" "$BINARY_PATH"; then
         log_error "安装新版本失败，正在从本次备份恢复"
         if restore_upgrade_backup; then
             ui_msgbox "错误" "安装新版本失败，已从本次备份恢复。"
@@ -732,23 +810,42 @@ upgrade_lite() {
         return 1
     fi
 
-    log_step "刷新服务配置..."
-    if ! create_service "$(read_listen_port)"; then
-        log_error "刷新服务配置失败，正在从本次备份恢复"
-        if restore_upgrade_backup; then
-            ui_msgbox "错误" "刷新服务配置失败，已从本次备份恢复。"
-        else
-            ui_msgbox "错误" "刷新服务配置失败，且原版本恢复后未能正常运行，请检查服务日志。"
+    log_step "检查服务配置..."
+    manager=$(current_service_manager)
+    service_exists=0
+    case "$manager" in
+        systemd)
+            [ -f "$(systemd_unit_file)" ] && service_exists=1
+            ;;
+        procd)
+            [ -f "$(initd_script)" ] && service_exists=1
+            ;;
+    esac
+    if [ "$service_exists" -eq 1 ]; then
+        log_info "保留现有服务配置（避免覆盖自定义监听地址与运行用户）"
+        [ -f "$ENV_FILE" ] && chmod 600 "$ENV_FILE" 2>/dev/null || true
+        if [ "$manager" = "systemd" ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
         fi
-        return 1
+    else
+        if ! create_service "$(read_listen_port)"; then
+            log_error "创建服务配置失败，正在从本次备份恢复"
+            if restore_upgrade_backup; then
+                ui_msgbox "错误" "创建服务配置失败，已从本次备份恢复。"
+            else
+                ui_msgbox "错误" "创建服务配置失败，且原版本恢复后未能正常运行，请检查服务日志。"
+            fi
+            return 1
+        fi
+        service_enable >/dev/null 2>&1 || true
     fi
-    service_enable >/dev/null 2>&1 || true
 
-    log_step "重启 轻量.Lite 服务..."
+    log_step "重启 Lite 服务..."
     service_ctl start
 
     if wait_for_service_active; then
-        ui_msgbox "升级完成" "轻量.Lite 升级成功 (通道: $CHANNEL)。后台一键更新已启用。"
+        rm -f "$backup_path"
+        ui_msgbox "升级完成" "Lite 升级成功 (通道: $CHANNEL)。后台一键更新已启用。"
     else
         log_error "新版本服务未能启动，正在从本次备份恢复"
         if restore_upgrade_backup; then
@@ -761,14 +858,14 @@ upgrade_lite() {
 }
 
 uninstall_lite() {
-    log_step "卸载 轻量.Lite..."
+    log_step "卸载 Lite..."
 
     if ! is_installed; then
-        ui_msgbox "提示" "轻量.Lite 未安装。"
+        ui_msgbox "提示" "Lite 未安装。"
         return 0
     fi
 
-    if ! ui_yesno "确认卸载" "这将删除 轻量.Lite 二进制文件和服务。\n\n您确定要继续吗？"; then
+    if ! ui_yesno "确认卸载" "这将删除 Lite 二进制文件和服务。\n\n您确定要继续吗？"; then
         log_info "卸载已取消"
         return 0
     fi
@@ -799,13 +896,13 @@ uninstall_lite() {
     log_step "删除二进制文件..."
     rm -f "$BINARY_PATH"
     rmdir "$INSTALL_DIR" 2>/dev/null || log_info "数据目录 $INSTALL_DIR 不为空，未删除"
-    log_success "轻量.Lite 二进制文件已删除"
-    ui_msgbox "卸载完成" "轻量.Lite 卸载完成。\n\n数据文件保留在 $DATA_DIR"
+    log_success "Lite 二进制文件已删除"
+    ui_msgbox "卸载完成" "Lite 卸载完成。\n\n数据文件保留在 $DATA_DIR"
 }
 
 show_status() {
     if ! is_installed; then
-        ui_msgbox "错误" "轻量.Lite 未安装。"
+        ui_msgbox "错误" "Lite 未安装。"
         return
     fi
     if ! service_available; then
@@ -820,7 +917,7 @@ show_status() {
         esac
         ui_msgbox "服务状态" "$status_output"
     else
-        log_step "轻量.Lite 服务状态:"
+        log_step "Lite 服务状态:"
         case "$manager" in
             systemd) systemctl status "$(service_unit)" --no-pager -l ;;
             procd) "$(initd_script)" status ;;
@@ -832,7 +929,7 @@ show_status() {
 
 show_logs() {
     if ! is_installed; then
-        ui_msgbox "错误" "轻量.Lite 未安装。"
+        ui_msgbox "错误" "Lite 未安装。"
         return
     fi
     if ! service_available; then
@@ -842,7 +939,7 @@ show_logs() {
     if tui_enabled; then
         clear 2>/dev/null || true
     fi
-    log_step "查看 轻量.Lite 服务日志 (按 Ctrl+C 退出)..."
+    log_step "查看 Lite 服务日志 (按 Ctrl+C 退出)..."
     manager=$(current_service_manager)
     case "$manager" in
         systemd) journalctl -u "$SERVICE_NAME" -f --no-pager ;;
@@ -858,14 +955,14 @@ show_logs() {
 
 restart_service() {
     if ! is_installed; then
-        ui_msgbox "错误" "轻量.Lite 未安装。"
+        ui_msgbox "错误" "Lite 未安装。"
         return
     fi
     if ! service_available; then
         ui_msgbox "错误" "未检测到 systemd 或 OpenWrt procd。无法重启服务。"
         return
     fi
-    log_step "重启 轻量.Lite 服务..."
+    log_step "重启 Lite 服务..."
     service_ctl restart 2>/dev/null || {
         service_ctl stop >/dev/null 2>&1 || true
         service_ctl start
@@ -879,14 +976,14 @@ restart_service() {
 
 stop_service() {
     if ! is_installed; then
-        ui_msgbox "错误" "轻量.Lite 未安装。"
+        ui_msgbox "错误" "Lite 未安装。"
         return
     fi
     if ! service_available; then
         ui_msgbox "错误" "未检测到 systemd 或 OpenWrt procd。无法停止服务。"
         return
     fi
-    log_step "停止 轻量.Lite 服务..."
+    log_step "停止 Lite 服务..."
     service_ctl stop
     ui_msgbox "成功" "服务已停止。"
 }
@@ -894,10 +991,10 @@ stop_service() {
 main_menu() {
     while true; do
         show_banner
-        choice=$(ui_menu "轻量.Lite 监控系统安装器" "请选择操作：" \
-            "1" "安装 轻量.Lite" \
-            "2" "升级 轻量.Lite" \
-            "3" "卸载 轻量.Lite" \
+        choice=$(ui_menu "Lite 监控系统安装器" "请选择操作：" \
+            "1" "安装 Lite" \
+            "2" "升级 Lite" \
+            "3" "卸载 Lite" \
             "4" "查看状态" \
             "5" "查看日志" \
             "6" "重启服务" \

@@ -104,6 +104,7 @@ func updateLease(c *gin.Context) {
 	lease.OwnerLoginSessionHash = accounts.SessionLookupKey(loginSession)
 	interrupt := leaseWorkMustStop(before, lease)
 	var saveErr error
+	var flushExpired []func()
 	agent_runtime.DrainRemoteDelivery(func() []agent_runtime.RemovedV2Event {
 		saveErr = saveLeasePolicy(database(), lease, time.Now().UTC())
 		if saveErr != nil || !interrupt {
@@ -111,8 +112,11 @@ func updateLease(c *gin.Context) {
 		}
 		// Do not send agent.mcp.revoke: agents remember revoked lease IDs,
 		// which would also block future work under the edited policy.
-		return interruptLeaseWork(lease.ID)
+		var removed []agent_runtime.RemovedV2Event
+		removed, flushExpired = interruptLeaseWorkDeferred(lease.ID)
+		return removed
 	})
+	flushDeferredCallbacks(flushExpired)
 	if saveErr != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(saveErr, ErrLeaseInactive) {
@@ -229,9 +233,15 @@ func sameTargetSet(left, right string) bool {
 }
 
 func interruptLeaseWork(leaseID string) []agent_runtime.RemovedV2Event {
-	removed := agent_runtime.RemoveMCPWorkEventsByLeaseID(leaseID)
-	stopLeaseOperations(leaseID, false)
+	removed, flushes := interruptLeaseWorkDeferred(leaseID)
+	flushDeferredCallbacks(flushes)
 	return removed
+}
+
+func interruptLeaseWorkDeferred(leaseID string) ([]agent_runtime.RemovedV2Event, []func()) {
+	removed := agent_runtime.RemoveMCPWorkEventsByLeaseID(leaseID)
+	flushes := stopLeaseOperationsDeferred(leaseID, false)
+	return removed, flushes
 }
 
 func saveLeasePolicy(db *gorm.DB, lease models.MCPLease, now time.Time) error {

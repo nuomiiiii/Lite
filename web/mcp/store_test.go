@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -203,6 +204,16 @@ func TestRecordDeniedAuthorizationAppearsInHistory(t *testing.T) {
 	}
 	if opCount != 0 {
 		t.Fatalf("denied authorization wrote %d operations, want 0", opCount)
+	}
+	if _, err := recordDeniedAuthorization(db, req, "user-1", "sess", now); !errors.Is(err, errAuthorizationRequestNotFound) {
+		t.Fatalf("second recordDeniedAuthorization = %v, want errAuthorizationRequestNotFound", err)
+	}
+	var leaseCount int64
+	if err := db.Model(&models.MCPLease{}).Count(&leaseCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if leaseCount != 1 {
+		t.Fatalf("denied leases = %d, want 1", leaseCount)
 	}
 }
 

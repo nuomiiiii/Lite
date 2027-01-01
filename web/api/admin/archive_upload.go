@@ -2,11 +2,13 @@ package admin
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/nuomiiiii/lite/database/auditlog"
 	"github.com/nuomiiiii/lite/pkg/rpc"
 	logger "github.com/nuomiiiii/lite/utils/log"
 	"github.com/nuomiiiii/lite/web/api"
@@ -24,7 +26,7 @@ func NewArchiveUploadHandler() *upload.Handler {
 }
 
 func newArchiveUploadHandler(store *upload.Store) *upload.Handler {
-	return upload.NewHandler(
+	handler := upload.NewHandler(
 		store,
 		adminUploadOwner,
 		map[upload.Purpose]upload.Finalizer{
@@ -36,6 +38,26 @@ func newArchiveUploadHandler(store *upload.Store) *upload.Handler {
 			upload.PurposeTheme:  maxThemeArchiveSize,
 		},
 	)
+	handler.BeforeInit = func(c *gin.Context, purpose upload.Purpose) (int, error) {
+		if purpose != upload.PurposeBackup {
+			return 0, nil
+		}
+		if err := api.VerifySensitive2FA(c); err != nil {
+			if api.IsSensitive2FARateLimited(err) {
+				return http.StatusTooManyRequests, err
+			}
+			return http.StatusUnauthorized, err
+		}
+		return 0, nil
+	}
+	handler.OnMerged = func(c *gin.Context, purpose upload.Purpose) {
+		if purpose == upload.PurposeBackup {
+			userUUID, _ := c.Get("uuid")
+			actor, _ := userUUID.(string)
+			auditlog.Event(c.ClientIP(), actor, "warn", "audit.backup_restore", nil)
+		}
+	}
+	return handler
 }
 
 func adminUploadOwner(c *gin.Context) string {

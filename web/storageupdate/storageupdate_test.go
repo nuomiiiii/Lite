@@ -147,3 +147,99 @@ func TestControllerProgressDoesNotMoveBackwardAcrossPhases(t *testing.T) {
 		}
 	}
 }
+
+func TestRetryRejectsAPIKey(t *testing.T) {
+	setupConfigDB(t)
+	const apiKey = "lite-test-site-api-key-123456"
+	if err := appconfig.Set(appconfig.ApiKeyKey, apiKey); err != nil {
+		t.Fatalf("seed site api key: %v", err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(api.IdentityMiddleware())
+	controller := NewController(metric.SQLiteMigrationSummary{Required: true})
+	controller.active.Store(true)
+	controller.status.State = "failed"
+	retried := false
+	controller.migrate = func(context.Context, metric.MigrationProgressFunc) error {
+		retried = true
+		return nil
+	}
+	controller.Register(r)
+
+	req := httptest.NewRequest(http.MethodPost, APIPath+"/retry", nil)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	resp := httptest.NewRecorder()
+	r.ServeHTTP(resp, req)
+	if resp.Code != http.StatusForbidden {
+		t.Fatalf("API key retry status = %d, want %d: %s", resp.Code, http.StatusForbidden, resp.Body.String())
+	}
+	if retried {
+		t.Fatal("API key triggered storage migration retry")
+	}
+}
+
+func TestRetryRejectsCrossOriginFetch(t *testing.T) {
+	setupConfigDB(t)
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		c.Set("role", api.RoleAdmin)
+		c.Next()
+	})
+	controller := NewController(metric.SQLiteMigrationSummary{Required: true})
+	controller.active.Store(true)
+	controller.status.State = "failed"
+	retried := make(chan struct{}, 1)
+	controller.migrate = func(context.Context, metric.MigrationProgressFunc) error {
+		retried <- struct{}{}
+		return nil
+	}
+	controller.Register(r)
+
+	for _, tc := range []struct {
+		name         string
+		origin       string
+		secFetchSite string
+	}{
+		{name: "cross-origin Origin header", origin: "https://evil.example"},
+		{name: "cross-site Sec-Fetch-Site header", secFetchSite: "cross-site"},
+		{name: "same-site Sec-Fetch-Site header", secFetchSite: "same-site"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://monitor.example"+APIPath+"/retry", nil)
+			req.Host = "monitor.example"
+			req.RemoteAddr = "203.0.113.10:42000"
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.secFetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+			}
+			resp := httptest.NewRecorder()
+			r.ServeHTTP(resp, req)
+			if resp.Code != http.StatusForbidden {
+				t.Fatalf("%s status = %d, want %d: %s", tc.name, resp.Code, http.StatusForbidden, resp.Body.String())
+			}
+		})
+	}
+
+	select {
+	case <-retried:
+		t.Fatal("cross-origin retry request triggered migration")
+	default:
+	}
+
+	sameOriginReq := httptest.NewRequest(http.MethodPost, "https://monitor.example"+APIPath+"/retry", nil)
+	sameOriginReq.Host = "monitor.example"
+	sameOriginReq.RemoteAddr = "203.0.113.10:42000"
+	sameOriginReq.Header.Set("Origin", "https://monitor.example")
+	sameOriginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	sameOriginResp := httptest.NewRecorder()
+	r.ServeHTTP(sameOriginResp, sameOriginReq)
+	if sameOriginResp.Code != http.StatusOK {
+		t.Fatalf("same-origin retry status = %d, want %d: %s", sameOriginResp.Code, http.StatusOK, sameOriginResp.Body.String())
+	}
+	<-retried
+}

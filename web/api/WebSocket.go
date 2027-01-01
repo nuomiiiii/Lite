@@ -1,6 +1,7 @@
 package api
 
 import (
+	"compress/flate"
 	"fmt"
 	"net/http"
 	"os"
@@ -19,6 +20,9 @@ func IsWebSocketUpgrade(c *gin.Context) bool {
 }
 
 func EnableWebSocketCompression(upgrader *websocket.Upgrader) {
+	if strings.EqualFold(os.Getenv("LITE_WS_DISABLE_COMPRESSION"), "true") {
+		return
+	}
 	upgrader.EnableCompression = true
 }
 
@@ -48,7 +52,14 @@ func UpgradeWebSocket(c *gin.Context, options ...WebSocketUpgradeOption) (*webso
 	for _, option := range options {
 		option(&upgrader)
 	}
-	return upgrader.Upgrade(c.Writer, c.Request, nil)
+	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
+	if err != nil {
+		return nil, err
+	}
+	if upgrader.EnableCompression {
+		_ = conn.SetCompressionLevel(flate.BestSpeed)
+	}
+	return conn, nil
 }
 
 func CheckWebSocketOrigin(r *http.Request) bool {

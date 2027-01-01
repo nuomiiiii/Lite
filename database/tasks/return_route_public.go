@@ -37,7 +37,7 @@ type publicReturnRouteBlockRow struct {
 }
 
 func ListPublicReturnRoutes(includeHidden bool) ([]PublicReturnRoute, error) {
-	return listPublicReturnRoutes(dbcore.GetDBInstance(), includeHidden)
+	return listPublicReturnRoutes(dbcore.GetReadDBInstance(), includeHidden)
 }
 
 func listPublicReturnRoutes(db *gorm.DB, includeHidden bool) ([]PublicReturnRoute, error) {

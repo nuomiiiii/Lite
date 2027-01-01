@@ -17,11 +17,14 @@ runs:
 
     - name: Extract frontend artifact
       shell: bash
+      env:
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
       run: |
         set -euxo pipefail
+        [[ "$ARTIFACT_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Invalid artifact-name: $ARTIFACT_NAME" >&2; exit 1; }
         rm -rf web/public/systemUI web/public/bundledThemes/Lite-theme web/public/rescueTheme
         mkdir -p web/public
-        tar -xzf "$RUNNER_TEMP/frontend-artifact/${{ inputs.artifact-name }}.tar.gz" -C web/public
+        tar -xzf "$RUNNER_TEMP/frontend-artifact/${ARTIFACT_NAME}.tar.gz" -C web/public
         grep -F '/system-assets/' web/public/systemUI/dist/index.html
         test -f web/public/bundledThemes/Lite-theme/Lite-theme.json
         test -f web/public/bundledThemes/Lite-theme/dist/index.html

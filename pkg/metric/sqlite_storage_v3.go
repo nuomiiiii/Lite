@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"strings"
 )
 
 const sqliteStorageVersion = 3
@@ -344,6 +345,24 @@ func (s *Store) createSQLiteV3CompatibilityObjects(ctx context.Context, tx *sql.
 	pointDeleteTrigger := s.cfg.TablePrefix + "points_delete_v3"
 	rollupInsertTrigger := s.cfg.TablePrefix + "rollups_insert_v3"
 	rollupDeleteTrigger := s.cfg.TablePrefix + "rollups_delete_v3"
+	// Refresh legacy insert triggers that unconditionally updated series.tags
+	// so existing V9 databases benefit from avoiding redundant B-tree writes.
+	for _, triggerName := range []string{pointInsertTrigger, rollupInsertTrigger} {
+		var triggerSQL sql.NullString
+		err := tx.QueryRowContext(
+			ctx,
+			`SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?`,
+			triggerName,
+		).Scan(&triggerSQL)
+		if err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("metric: inspect SQLite V3 trigger %s: %w", triggerName, err)
+		}
+		if err == nil && triggerSQL.Valid && !strings.Contains(strings.ToUpper(triggerSQL.String), "WHERE TAGS IS NOT EXCLUDED.TAGS") {
+			if _, dropErr := tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS `+triggerName); dropErr != nil {
+				return fmt.Errorf("metric: drop legacy SQLite V3 trigger %s: %w", triggerName, dropErr)
+			}
+		}
+	}
 	statements := []string{
 		fmt.Sprintf(`CREATE VIEW IF NOT EXISTS %s AS
 		 SELECT p.series_id AS id, s.metric_name, s.entity_id, s.tags_hash,
@@ -358,7 +377,7 @@ func (s *Store) createSQLiteV3CompatibilityObjects(ctx context.Context, tx *sql.
 		fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS %s INSTEAD OF INSERT ON %s BEGIN
 		 INSERT INTO %s (metric_name, entity_id, tags_hash, tags)
 		 VALUES (NEW.metric_name, NEW.entity_id, NEW.tags_hash, NEW.tags)
-		 ON CONFLICT(metric_name, entity_id, tags_hash) DO UPDATE SET tags = excluded.tags;
+		 ON CONFLICT(metric_name, entity_id, tags_hash) DO UPDATE SET tags = excluded.tags WHERE tags IS NOT excluded.tags;
 		 INSERT INTO %s (series_id, ts_nano, value, labels, created_at)
 		 SELECT id, NEW.ts_nano, NEW.value, NEW.labels, NEW.created_at FROM %s
 		 WHERE metric_name = NEW.metric_name AND entity_id = NEW.entity_id AND tags_hash = NEW.tags_hash
@@ -371,7 +390,7 @@ func (s *Store) createSQLiteV3CompatibilityObjects(ctx context.Context, tx *sql.
 		fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS %s INSTEAD OF INSERT ON %s BEGIN
 		 INSERT INTO %s (metric_name, entity_id, tags_hash, tags)
 		 VALUES (NEW.metric_name, NEW.entity_id, NEW.tags_hash, NEW.tags)
-		 ON CONFLICT(metric_name, entity_id, tags_hash) DO UPDATE SET tags = excluded.tags;
+		 ON CONFLICT(metric_name, entity_id, tags_hash) DO UPDATE SET tags = excluded.tags WHERE tags IS NOT excluded.tags;
 		 INSERT INTO %s
 		  (series_id, resolution_nano, bucket_nano, count, sum, sum_sq, min_val, max_val,
 		   first_val, first_ts, last_val, last_ts, digest, created_at)

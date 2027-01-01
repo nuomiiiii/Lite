@@ -890,12 +890,25 @@ func TestStaticKeepsSystemUIAndPublicThemeResourcesIsolated(t *testing.T) {
 	}
 
 	entries, err := fs.Glob(PublicFS, "systemUI/dist/assets/entry-*.js")
+	if err == nil && len(entries) == 0 {
+		entries, err = fs.Glob(PublicFS, "systemUI/dist/assets/entry-*.js.gz")
+	}
 	if err != nil || len(entries) == 0 {
 		t.Fatalf("find embedded system UI entry: %v", err)
 	}
-	assetPath := "/system-assets/" + strings.TrimPrefix(entries[0], "systemUI/dist/")
+	assetPath := "/system-assets/" + strings.TrimSuffix(strings.TrimPrefix(entries[0], "systemUI/dist/"), ".gz")
 	if asset := request(assetPath); asset.Code != http.StatusOK {
 		t.Fatalf("GET %s status=%d", assetPath, asset.Code)
+	}
+	gzReq := httptest.NewRequest(http.MethodGet, assetPath, nil)
+	gzReq.Header.Set("Accept-Encoding", "gzip")
+	gzRecorder := httptest.NewRecorder()
+	router.ServeHTTP(gzRecorder, gzReq)
+	if gzRecorder.Code != http.StatusOK {
+		t.Fatalf("GET %s (gzip) status=%d", assetPath, gzRecorder.Code)
+	}
+	if strings.HasSuffix(entries[0], ".gz") && gzRecorder.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("GET %s (gzip) Content-Encoding=%q, want gzip", assetPath, gzRecorder.Header().Get("Content-Encoding"))
 	}
 	favicon := request("/favicon.ico")
 	if favicon.Code != http.StatusOK {

@@ -37,16 +37,17 @@ func longTermTestDB(t *testing.T) *gorm.DB {
 		t.Fatal(err)
 	}
 	longTermTestCreate(t, db, &models.User{UUID: "owner", Username: "test-owner", Passwd: "fixture-not-a-real-password"})
-	oldDatabase, oldOwner, oldEnabled := database, longTermOwnerLookup, isMCPEnabled
+	oldDatabase, oldOwner, oldEnabled, oldRemote := database, longTermOwnerLookup, isMCPEnabled, isRemoteMgmtEnabled
 	database = func() *gorm.DB { return db }
 	longTermOwnerLookup = func(uuid string) (bool, error) { return uuid == "owner", nil }
 	isMCPEnabled = func() bool { return true }
+	isRemoteMgmtEnabled = func() bool { return true }
 	refreshMu.Lock()
 	oldRefresh := refreshIn
 	refreshIn = map[string]*refreshWait{}
 	refreshMu.Unlock()
 	t.Cleanup(func() {
-		database, longTermOwnerLookup, isMCPEnabled = oldDatabase, oldOwner, oldEnabled
+		database, longTermOwnerLookup, isMCPEnabled, isRemoteMgmtEnabled = oldDatabase, oldOwner, oldEnabled, oldRemote
 		refreshMu.Lock()
 		refreshIn = oldRefresh
 		refreshMu.Unlock()

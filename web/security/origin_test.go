@@ -170,3 +170,131 @@ func TestOriginMatchesRequestKeepsDirectSameHostSupport(t *testing.T) {
 		t.Fatal("direct same-host origin was rejected")
 	}
 }
+
+func TestRemoteOriginAllowedRejectsLoopbackDevOriginBehindLocalReverseProxy(t *testing.T) {
+	// Production behind a local reverse proxy: RemoteAddr is loopback, Host is public.
+	proxiedPublicHost := httptest.NewRequest("GET", "http://monitor.example.com/api/admin/client/remote", nil)
+	proxiedPublicHost.Host = "monitor.example.com"
+	proxiedPublicHost.RemoteAddr = "127.0.0.1:41234"
+	proxiedPublicHost.Header.Set("Origin", "http://localhost:5273")
+	if RemoteOriginAllowed(proxiedPublicHost) {
+		t.Fatal("loopback dev origin was accepted for a non-loopback Host behind local proxy")
+	}
+
+	// Local proxy forwarding loopback Host with proxy forwarding headers.
+	for _, header := range []struct {
+		name  string
+		value string
+	}{
+		{"X-Forwarded-For", "203.0.113.10"},
+		{"X-Forwarded-Host", "monitor.example.com"},
+		{"X-Forwarded-Proto", "https"},
+		{"X-Real-IP", "203.0.113.10"},
+		{"CF-Connecting-IP", "203.0.113.10"},
+		{"Via", "1.1 varnish"},
+		{"Forwarded", `for=203.0.113.10;proto=https;host="monitor.example.com"`},
+	} {
+		req := httptest.NewRequest("GET", "http://127.0.0.1:27777/api/admin/client/remote", nil)
+		req.Host = "127.0.0.1:27777"
+		req.RemoteAddr = "127.0.0.1:41234"
+		req.Header.Set(header.name, header.value)
+		req.Header.Set("Origin", "http://127.0.0.1:5273")
+		if RemoteOriginAllowed(req) {
+			t.Fatalf("loopback dev origin was accepted when %s header was present", header.name)
+		}
+	}
+
+	// Non-http/https schemes must be rejected even for loopback origins.
+	for _, badOrigin := range []string{
+		"ftp://localhost:5273",
+		"file://localhost",
+		"javascript://127.0.0.1",
+		"ws://127.0.0.1:5273",
+		"chrome-extension://localhost",
+	} {
+		req := httptest.NewRequest("GET", "http://127.0.0.1:27777/api/admin/client/remote", nil)
+		req.Host = "127.0.0.1:27777"
+		req.RemoteAddr = "127.0.0.1:41234"
+		req.Header.Set("Origin", badOrigin)
+		if RemoteOriginAllowed(req) {
+			t.Fatalf("non-http/https loopback dev origin %q was accepted", badOrigin)
+		}
+	}
+
+	// Direct IPv6 and localhost dev requests without proxy headers still work.
+	directIPv6 := httptest.NewRequest("GET", "http://[::1]:27777/api/admin/client/remote", nil)
+	directIPv6.Host = "[::1]:27777"
+	directIPv6.RemoteAddr = "[::1]:41234"
+	directIPv6.Header.Set("Origin", "http://localhost:5273")
+	if !RemoteOriginAllowed(directIPv6) {
+		t.Fatal("direct loopback IPv6 dev origin was rejected")
+	}
+}
+
+func TestOriginMatchesRequestMultiLineProxyHeadersAndTrailingInvalidEntry(t *testing.T) {
+	// Multiple X-Forwarded-Host header lines: proxy-appended final line overrides client first line.
+	req := httptest.NewRequest("GET", "http://127.0.0.1:27777/api/clients", nil)
+	req.Host = "127.0.0.1:27777"
+	req.RemoteAddr = "127.0.0.1:41234"
+	req.Header.Add("X-Forwarded-Host", "evil.example")
+	req.Header.Add("X-Forwarded-Host", "monitor.example.com")
+	if OriginMatchesRequest("https://evil.example", req) {
+		t.Fatal("client-supplied first X-Forwarded-Host line overrode proxy-appended line")
+	}
+	if !OriginMatchesRequest("https://monitor.example.com", req) {
+		t.Fatal("proxy-appended final X-Forwarded-Host line was not accepted")
+	}
+
+	// Multiple Forwarded header lines.
+	rfcReq := httptest.NewRequest("GET", "http://127.0.0.1:27777/api/clients", nil)
+	rfcReq.Host = "127.0.0.1:27777"
+	rfcReq.RemoteAddr = "127.0.0.1:41234"
+	rfcReq.Header.Add("Forwarded", `for=198.51.100.1;host="evil.example"`)
+	rfcReq.Header.Add("Forwarded", `for=192.0.2.10;proto=https;host="monitor.example.com"`)
+	if OriginMatchesRequest("https://evil.example", rfcReq) {
+		t.Fatal("client-supplied first Forwarded header line overrode proxy-appended line")
+	}
+	if !OriginMatchesRequest("https://monitor.example.com", rfcReq) {
+		t.Fatal("proxy-appended final Forwarded header line was not accepted")
+	}
+
+	// Trailing invalid entry must stop and reject rather than falling back to earlier entry.
+	if got := lastForwardedHost("evil.example, bad/host"); got != "" {
+		t.Fatalf("lastForwardedHost returned %q for invalid trailing entry, want empty", got)
+	}
+}
+
+func TestOriginMatchesRequestXForwardedHostPrecedenceOverForwarded(t *testing.T) {
+	req := httptest.NewRequest("GET", "http://127.0.0.1:27777/api/clients", nil)
+	req.Host = "127.0.0.1:27777"
+	req.RemoteAddr = "127.0.0.1:41234"
+	req.Header.Set("X-Forwarded-Host", "good.example")
+	req.Header.Set("Forwarded", `for=192.0.2.10;proto=https;host="evil.example"`)
+
+	if !OriginMatchesRequest("https://good.example", req) {
+		t.Fatal("authoritative X-Forwarded-Host was rejected")
+	}
+	if OriginMatchesRequest("https://evil.example", req) {
+		t.Fatal("spoofed Forwarded host bypassed authoritative X-Forwarded-Host")
+	}
+
+	// Non-empty invalid X-Forwarded-Host must fail closed without falling through to Forwarded.
+	invalidReq := httptest.NewRequest("GET", "http://127.0.0.1:27777/api/clients", nil)
+	invalidReq.Host = "127.0.0.1:27777"
+	invalidReq.RemoteAddr = "127.0.0.1:41234"
+	invalidReq.Header.Set("X-Forwarded-Host", "bad/host")
+	invalidReq.Header.Set("Forwarded", `host="evil.example"`)
+	if OriginMatchesRequest("https://evil.example", invalidReq) {
+		t.Fatal("invalid X-Forwarded-Host fell through to Forwarded header")
+	}
+
+	// Whitespace-only X-Forwarded-Host falls back cleanly to Forwarded.
+	blankReq := httptest.NewRequest("GET", "http://127.0.0.1:27777/api/clients", nil)
+	blankReq.Host = "127.0.0.1:27777"
+	blankReq.RemoteAddr = "127.0.0.1:41234"
+	blankReq.Header.Set("X-Forwarded-Host", "   ")
+	blankReq.Header.Set("Forwarded", `host="good.example"`)
+	if !OriginMatchesRequest("https://good.example", blankReq) {
+		t.Fatal("whitespace-only X-Forwarded-Host blocked valid Forwarded host")
+	}
+}

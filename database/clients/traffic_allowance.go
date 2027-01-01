@@ -68,36 +68,52 @@ func applyClientDisplayFields(client *models.Client, now time.Time) bool {
 // PersistTrafficDisplayFields 把列表读取时只在内存里算的周期切换写回数据库。
 // 由每分钟的流量检查调用，因此打开服务器列表时不再逐台更新。
 func PersistTrafficDisplayFields() error {
-	db := dbcore.GetDBInstance()
 	var list []models.Client
-	if err := db.Find(&list).Error; err != nil {
+	if err := dbcore.GetReadDBInstance().
+		Select(
+			"uuid",
+			"traffic_reset_day",
+			"traffic_reset_time",
+			"traffic_reset_timezone",
+			"traffic_reset_allowance",
+			"traffic_reset_cycle",
+		).
+		Where("traffic_reset_allowance != 0 OR traffic_reset_cycle != ''").
+		Find(&list).Error; err != nil {
 		return err
 	}
-	return applyClientDisplayFieldsAndPersist(db, list, time.Now().UTC())
+	if len(list) == 0 {
+		return nil
+	}
+	return applyClientDisplayFieldsAndPersist(dbcore.GetDBInstance(), list, time.Now().UTC())
 }
 
 func applyClientDisplayFieldsAndPersist(db *gorm.DB, clients []models.Client, now time.Time) error {
-	updated := false
+	changed := make([]int, 0)
 	for index := range clients {
-		if !applyClientDisplayFields(&clients[index], now) {
-			continue
+		if applyClientDisplayFields(&clients[index], now) {
+			changed = append(changed, index)
 		}
-		if err := db.Model(&models.Client{}).
-			Where("uuid = ?", clients[index].UUID).
-			Updates(map[string]any{
-				"traffic_reset_allowance": clients[index].TrafficResetAllowance,
-				"traffic_reset_cycle":     clients[index].TrafficResetCycle,
-			}).Error; err != nil {
-			if updated {
-				invalidateClientListCache()
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		for _, index := range changed {
+			if err := tx.Model(&models.Client{}).
+				Where("uuid = ?", clients[index].UUID).
+				Updates(map[string]any{
+					"traffic_reset_allowance": clients[index].TrafficResetAllowance,
+					"traffic_reset_cycle":     clients[index].TrafficResetCycle,
+				}).Error; err != nil {
+				return err
 			}
-			return err
 		}
-		updated = true
+		return nil
+	}); err != nil {
+		return err
 	}
-	if updated {
-		invalidateClientListCache()
-	}
+	invalidateClientListCache()
 	return nil
 }
 

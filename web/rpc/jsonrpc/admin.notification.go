@@ -185,7 +185,7 @@ func adminSetLoadAlertSilence(_ context.Context, req *rpc.JsonRpcRequest) (any, 
 
 func adminListOfflineNotifications(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var notifications []models.OfflineNotification
-	if err := dbcore.GetDBInstance().Model(&models.OfflineNotification{}).Find(&notifications).Error; err != nil {
+	if err := dbcore.GetReadDBInstance().Model(&models.OfflineNotification{}).Find(&notifications).Error; err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to list offline notifications: "+err.Error(), nil)
 	}
 	return notifications, nil

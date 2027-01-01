@@ -118,12 +118,12 @@ func TestTwoFactorEndpointsRejectOverwriteWithConflict(t *testing.T) {
 func TestCrossSiteNavigationRejectedOnBindAndSetTheme(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
+	r := gin.New()
+	r.GET("/api/admin/oauth2/bind", api.RejectNonSameOriginFetch(), BindingExternalAccount)
 	w1 := httptest.NewRecorder()
-	c1, _ := gin.CreateTestContext(w1)
 	req1 := httptest.NewRequest(http.MethodGet, "/api/admin/oauth2/bind", nil)
 	req1.Header.Set("Sec-Fetch-Site", "cross-site")
-	c1.Request = req1
-	BindingExternalAccount(c1)
+	r.ServeHTTP(w1, req1)
 	if w1.Code != http.StatusForbidden {
 		t.Fatalf("BindingExternalAccount cross-site status = %d, want 403", w1.Code)
 	}

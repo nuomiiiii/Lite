@@ -5,17 +5,20 @@ import (
 )
 
 const (
-	AdminDefaultPageSize    = 20
-	AdminDefaultPageSizeMin = 5
-	AdminDefaultPageSizeMax = 100
-	DefaultSitename         = "轻量.Lite"
-	DefaultSiteDescription  = "轻量.Lite丨更适合MJJ的养老探针"
+	AdminDefaultPageSize            = 20
+	AdminDefaultPageSizeMin         = 5
+	AdminDefaultPageSizeMax         = 100
+	DefaultRemoteIdleTimeoutMinutes = 30
+	RemoteIdleTimeoutMinMinutes     = 5
+	RemoteIdleTimeoutMaxMinutes     = 240
+	DefaultSitename                 = "Lite"
+	DefaultSiteDescription          = "Lite丨更适合MJJ的养老探针"
 )
 
 type Settings struct {
 	ID                     uint   `json:"id,omitempty"`                                             // 1
-	Sitename               string `json:"sitename" default:"轻量.Lite"`                            // 站点名称，默认 "轻量.Lite"
-	Description            string `json:"description" default:"轻量.Lite丨更适合MJJ的养老探针"`     // 站点描述
+	Sitename               string `json:"sitename" default:"Lite"`                            // 站点名称，默认 "Lite"
+	Description            string `json:"description" default:"Lite丨更适合MJJ的养老探针"`     // 站点描述
 	AdminDefaultPageSize   int    `json:"admin_default_page_size" default:"20"`                     // 后台列表默认每页条数
 	ReduceMotion           bool   `json:"reduce_motion" default:"false"`                            // 兼容旧库；界面不再提供关闭动效的开关
 	AutoOrderNewClients    bool   `json:"auto_order_new_clients_by_region" default:"false"`         // 新服务器首次识别国家\地区后自动排到同组同国家\地区节点后面，默认关闭
@@ -32,8 +35,9 @@ type Settings struct {
 	VisitorAuditEnabled    bool   `json:"visitor_audit_enabled" default:"false"`                    // 是否允许公开访客事件写入审计日志，默认 false
 	EulaAccepted           bool   `json:"eula_accepted" default:"false"`
 	BaseScriptsURLKey      string `json:"base_scripts_url" default:""`
-	AllowRemoteManagement  bool   `json:"allow_remote_management" default:"false"`
-	AllowMCP               bool   `json:"allow_mcp" default:"false"`
+	AllowRemoteManagement    bool   `json:"allow_remote_management" default:"false"`
+	RemoteIdleTimeoutMinutes int    `json:"remote_idle_timeout_minutes" default:"30"`
+	AllowMCP                 bool   `json:"allow_mcp" default:"false"`
 	MCPDefaultDurationMin  int    `json:"mcp_default_duration_minutes" default:"30"`
 	MCPMaxDurationMin      int    `json:"mcp_max_duration_minutes" default:"1440"`
 	MCPMaxConcurrency      int    `json:"mcp_max_concurrency" default:"4"`
@@ -91,8 +95,9 @@ const (
 	SiteFactoryDefaultsKey   = "site_factory_defaults_v2"
 	EulaAcceptedKey          = "eula_accepted"
 	BaseScriptsURLKey        = "base_scripts_url"
-	AllowRemoteManagementKey = "allow_remote_management"
-	AllowMCPKey              = "allow_mcp"
+	AllowRemoteManagementKey    = "allow_remote_management"
+	RemoteIdleTimeoutMinutesKey = "remote_idle_timeout_minutes"
+	AllowMCPKey                 = "allow_mcp"
 	MCPDefaultDurationMinKey = "mcp_default_duration_minutes"
 	MCPMaxDurationMinKey     = "mcp_max_duration_minutes"
 	MCPMaxConcurrencyKey     = "mcp_max_concurrency"

@@ -2,11 +2,12 @@ package jsonrpc
 
 import (
 	"context"
-	"strings"
+	"errors"
 
 	"github.com/nuomiiiii/lite/database/accounts"
 	"github.com/nuomiiiii/lite/pkg/config"
 	"github.com/nuomiiiii/lite/pkg/rpc"
+	"gorm.io/gorm"
 )
 
 // privateSiteLoginWhitelist 私有站点模式下仍允许匿名访问的方法白名单。
@@ -41,19 +42,22 @@ func Dispatch(ctx context.Context, meta *rpc.ContextMeta, req *rpc.JsonRpcReques
 		meta.Permission = meta.Principal.PrimaryRole()
 	}
 
+	// 命名空间权限校验:基于 Principal 的能力集(集合成员语义)。
+	if !rpc.CheckPrincipal(meta.Principal, req.Method) {
+		return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "Permission denied", nil)
+	}
+
 	// 私有站点：未认证访客一律拒绝，但放行登录页所需的元信息接口(见 issue #567)。
 	// 持有有效临时分享许可(temp_key)的匿名访客同样放行，使「临时分析」分享链接在私有站点下可用；
 	// 后续 CheckPrincipal 仍会将匿名主体限制在 public:*(guest 角色)范围内，admin 方法不受影响。
 	if meta.Principal.Type == rpc.PrincipalAnonymous && !privateSiteLoginWhitelist[req.Method] && !meta.TempShareValid {
-		if privateSite, _ := config.GetAs[bool](config.PrivateSiteKey); privateSite {
+		privateSite, err := config.GetAs[bool](config.PrivateSiteKey)
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return rpc.ErrorResponse(req.ID, rpc.InternalError, "Failed to verify site privacy configuration", nil)
+		}
+		if privateSite {
 			return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "Private site enabled, please login first", nil)
 		}
-	}
-
-	// 命名空间权限校验:基于 Principal 的能力集(集合成员语义)。
-	if !rpc.CheckPrincipal(meta.Principal, req.Method) {
-
-		return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "Permission denied", nil)
 	}
 	if adminSessionRejected(meta, req.Method) {
 		return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "session expired", nil)
@@ -62,13 +66,15 @@ func Dispatch(ctx context.Context, meta *rpc.ContextMeta, req *rpc.JsonRpcReques
 	return rpc.CallWithContext(rpc.NewContextWithMeta(ctx, meta), req.ID, req.Method, req.Params)
 }
 
-// adminSessionRejected rejects a human administrator whose login session is gone.
+// adminSessionRejected rejects a human administrator whose login session is gone
+// across all RPC namespaces (admin, common, public) so revoked sessions cannot
+// keep reading private-site or hidden-node data over long-lived sockets.
 // API keys are unchanged here. Internal calls have no session token and stay allowed.
-func adminSessionRejected(meta *rpc.ContextMeta, method string) bool {
-	if meta == nil || meta.Principal == nil || !strings.HasPrefix(method, "admin:") {
+func adminSessionRejected(meta *rpc.ContextMeta, _ string) bool {
+	if meta == nil || meta.Principal == nil {
 		return false
 	}
-	if meta.Principal.IsAPIKey || meta.Principal.Type == rpc.PrincipalAPIKey {
+	if meta.Principal.IsAPIKey || meta.Principal.Type != rpc.PrincipalUser {
 		return false
 	}
 	if meta.SessionToken == "" {
@@ -81,6 +87,18 @@ func adminSessionRejected(meta *rpc.ContextMeta, method string) bool {
 // group: 调用者权限分组 (guest/client/admin)；method: "namespace:method"；params: 参数。
 func OnInternalRequest(ctx context.Context, group string, method string, params interface{}) *rpc.JsonRpcResponse {
 	meta := &rpc.ContextMeta{Permission: group}
+	req := &rpc.JsonRpcRequest{Version: rpc.RPC_VERSION, Method: method, Params: params}
+	return Dispatch(ctx, meta, req)
+}
+
+// OnInternalRequestWithTempShare invokes an RPC method on behalf of a guest
+// holding a valid temporary share link without elevating them to admin.
+func OnInternalRequestWithTempShare(ctx context.Context, method string, params interface{}) *rpc.JsonRpcResponse {
+	meta := &rpc.ContextMeta{
+		Permission:     "guest",
+		Principal:      rpc.NewAnonymousPrincipal(),
+		TempShareValid: true,
+	}
 	req := &rpc.JsonRpcRequest{Version: rpc.RPC_VERSION, Method: method, Params: params}
 	return Dispatch(ctx, meta, req)
 }

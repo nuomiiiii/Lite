@@ -74,6 +74,10 @@ func (s *Store) pingTaskDistributionsFromRaw(ctx context.Context, entityID strin
 	if err != nil {
 		return nil, err
 	}
+	return pingTaskDistributionsFromRawPoints(points), nil
+}
+
+func pingTaskDistributionsFromRawPoints(points []Point) map[string]PingDistribution {
 	grouped := make(map[string][]float64)
 	for _, point := range points {
 		if point.Value < 0 || math.IsNaN(point.Value) || math.IsInf(point.Value, 0) {
@@ -89,7 +93,7 @@ func (s *Store) pingTaskDistributionsFromRaw(ctx context.Context, entityID strin
 	for taskID, values := range grouped {
 		out[taskID] = pingDistributionFromValues(values)
 	}
-	return out, nil
+	return out
 }
 
 func (s *Store) pingTaskDistributionsFromMergedBuckets(ctx context.Context, query AggregateQuery, now time.Time) (map[string]PingDistribution, error) {
@@ -99,6 +103,10 @@ func (s *Store) pingTaskDistributionsFromMergedBuckets(ctx context.Context, quer
 	if err != nil {
 		return nil, err
 	}
+	return pingTaskDistributionsFromBuckets(ctx, groups)
+}
+
+func pingTaskDistributionsFromBuckets(ctx context.Context, groups map[rollupKey]*rollupBucket) (map[string]PingDistribution, error) {
 	merged := make(map[string]*rollupBucket)
 	for _, bucket := range groups {
 		if bucket == nil || bucket.count == 0 {

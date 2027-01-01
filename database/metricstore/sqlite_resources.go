@@ -8,13 +8,15 @@ const (
 )
 
 type sqliteResourceProfile struct {
-	MemoryBytes         int64
-	CPUCount            int
-	WriterCacheKB       int
-	ReaderCacheKB       int
-	ReadPoolSize        int
-	HeavyReadConcurrent int
-	MMapBytes           int64
+	MemoryBytes           int64
+	CPUCount              int
+	WriterCacheKB         int
+	ReaderCacheKB         int
+	ReadPoolSize          int
+	HeavyReadConcurrent   int
+	MMapBytes             int64
+	WALAutoCheckpoint     int
+	JournalSizeLimitBytes int64
 }
 
 func detectSQLiteResourceProfile() sqliteResourceProfile {
@@ -36,22 +38,30 @@ func sqliteResourceProfileFor(memoryBytes int64, cpuCount int) sqliteResourcePro
 	// Size caches from the 256 MiB product floor upward. mmap stays off so
 	// metrics.db pages are not kept twice (SQLite cache + mapping). Extra host
 	// RAM does not buy a larger cache until well above 2 GiB.
+	// WAL checkpoint thresholds are sized to let hot B-Tree pages coalesce in
+	// WAL before checkpointing back into metrics.db, reducing write amplification.
 	profile := sqliteResourceProfile{
-		MemoryBytes:         memoryBytes,
-		CPUCount:            cpuCount,
-		WriterCacheKB:       4 * 1024,
-		ReaderCacheKB:       2 * 1024,
-		ReadPoolSize:        1,
-		HeavyReadConcurrent: 1,
-		MMapBytes:           0,
+		MemoryBytes:           memoryBytes,
+		CPUCount:              cpuCount,
+		WriterCacheKB:         4 * 1024,
+		ReaderCacheKB:         2 * 1024,
+		ReadPoolSize:          1,
+		HeavyReadConcurrent:   1,
+		MMapBytes:             0,
+		WALAutoCheckpoint:     1500,
+		JournalSizeLimitBytes: 12 * mib,
 	}
 	switch {
 	case memoryBytes <= 256*mib:
 		profile.WriterCacheKB = 1 * 1024
 		profile.ReaderCacheKB = 1 * 1024
+		profile.WALAutoCheckpoint = 512
+		profile.JournalSizeLimitBytes = 4 * mib
 	case memoryBytes <= 512*mib:
 		profile.WriterCacheKB = 2 * 1024
 		profile.ReaderCacheKB = 1 * 1024
+		profile.WALAutoCheckpoint = 1000
+		profile.JournalSizeLimitBytes = 8 * mib
 	case memoryBytes <= gib:
 		// Defaults above: about 6 MiB of SQLite cache on 1 GiB hosts.
 	case memoryBytes <= 2*gib:
@@ -59,6 +69,8 @@ func sqliteResourceProfileFor(memoryBytes int64, cpuCount int) sqliteResourcePro
 	default:
 		profile.WriterCacheKB = 8 * 1024
 		profile.ReaderCacheKB = 4 * 1024
+		profile.WALAutoCheckpoint = 2000
+		profile.JournalSizeLimitBytes = 16 * mib
 	}
 
 	if cpuCount >= 2 && memoryBytes > 512*mib {

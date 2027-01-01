@@ -131,11 +131,6 @@ func TestCleanupOrphanedClientDataRepairsAllAssociations(t *testing.T) {
 		&models.Task{},
 		&models.TaskResult{},
 	))
-	for _, table := range []string{"records", "records_long_term", "gpu_records", "ping_records"} {
-		require.NoError(t, db.Exec("CREATE TABLE "+table+" (client TEXT NOT NULL, task_id INTEGER)").Error)
-		require.NoError(t, db.Exec("INSERT INTO "+table+" (client, task_id) VALUES (?, ?), (?, ?)",
-			"client-a", 1, "deleted-client", 999).Error)
-	}
 	require.NoError(t, db.Create([]models.Client{
 		{UUID: "client-a", Token: "token-a"},
 		{UUID: "client-b", Token: "token-b"},
@@ -205,10 +200,5 @@ func TestCleanupOrphanedClientDataRepairsAllAssociations(t *testing.T) {
 		var count int64
 		require.NoError(t, db.Model(model).Count(&count).Error)
 		assert.Equal(t, int64(1), count)
-	}
-	for _, table := range []string{"records", "records_long_term", "gpu_records", "ping_records"} {
-		var count int64
-		require.NoError(t, db.Table(table).Count(&count).Error)
-		assert.Equal(t, int64(1), count, table)
 	}
 }

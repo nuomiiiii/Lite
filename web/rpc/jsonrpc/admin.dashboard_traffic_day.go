@@ -3,10 +3,12 @@ package jsonrpc
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nuomiiiii/lite/database/clients"
 	"github.com/nuomiiiii/lite/database/dbcore"
 	"github.com/nuomiiiii/lite/database/models"
 	"github.com/nuomiiiii/lite/database/trafficledger"
@@ -17,9 +19,11 @@ import (
 const dashboardTodayTrafficTTL = 2 * time.Minute
 
 type dashboardTodayTrafficSnapshot struct {
-	day   string
-	at    time.Time
-	items []dashboardTrafficRankItem
+	day       string
+	tz        string
+	clientGen uint64
+	at        time.Time
+	items     []dashboardTrafficRankItem
 }
 
 var (
@@ -46,21 +50,40 @@ func fillDashboardTrafficPeriod(summary *dashboardTrafficSummary) {
 	summary.DailyAverageBillable = summary.PeriodBillable / days
 }
 
-func storeDashboardTodayTraffic(day string, items []dashboardTrafficRankItem) {
+func dashboardLocationName(loc *time.Location) string {
+	if loc == nil {
+		return trafficledger.BeijingLocation.String()
+	}
+	return loc.String()
+}
+
+func storeDashboardTodayTraffic(day string, loc *time.Location, clientGen uint64, items []dashboardTrafficRankItem) {
 	cloned := append([]dashboardTrafficRankItem(nil), items...)
 	dashboardTodayTrafficMu.Lock()
 	dashboardTodayTraffic = dashboardTodayTrafficSnapshot{
-		day:   day,
-		at:    time.Now().UTC(),
-		items: cloned,
+		day:       day,
+		tz:        dashboardLocationName(loc),
+		clientGen: clientGen,
+		at:        time.Now().UTC(),
+		items:     cloned,
 	}
 	dashboardTodayTrafficMu.Unlock()
 }
 
-func loadCachedDashboardTodayTraffic(day string, now time.Time) ([]dashboardTrafficRankItem, bool) {
+func invalidateDashboardTodayTraffic() {
+	dashboardTodayTrafficMu.Lock()
+	dashboardTodayTraffic = dashboardTodayTrafficSnapshot{}
+	dashboardTodayTrafficMu.Unlock()
+}
+
+func loadCachedDashboardTodayTraffic(day string, loc *time.Location, clientGen uint64, now time.Time) ([]dashboardTrafficRankItem, bool) {
+	tz := dashboardLocationName(loc)
 	dashboardTodayTrafficMu.Lock()
 	defer dashboardTodayTrafficMu.Unlock()
-	if dashboardTodayTraffic.day != day || len(dashboardTodayTraffic.items) == 0 {
+	if dashboardTodayTraffic.day != day ||
+		dashboardTodayTraffic.tz != tz ||
+		dashboardTodayTraffic.clientGen != clientGen ||
+		len(dashboardTodayTraffic.items) == 0 {
 		return nil, false
 	}
 	if now.Sub(dashboardTodayTraffic.at) > dashboardTodayTrafficTTL {
@@ -112,37 +135,39 @@ func parseDashboardTrafficDay(raw string, now time.Time, loc *time.Location) (ti
 }
 
 func loadDashboardTrafficDay(ctx context.Context, day, now time.Time) ([]dashboardTrafficRankItem, error) {
-	clientList, err := listDashboardTrafficClients(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list dashboard traffic clients: %w", err)
-	}
 	key := day.Format(time.DateOnly)
 	today := dashboardDay(now, day.Location())
 	if day.Equal(today) {
-		if items, ok := loadCachedDashboardTodayTraffic(key, now); ok {
+		if items, ok := loadCachedDashboardTodayTraffic(key, day.Location(), clients.CacheGeneration(), now); ok {
 			return items, nil
 		}
+	}
+	clientList, err := listDashboardTrafficClients(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list dashboard traffic clients: %w", err)
 	}
 	usage, err := loadDashboardTrafficDayUsage(ctx, clientList, day, today, now)
 	if err != nil {
 		return nil, err
 	}
-	adjustments, err := trafficledger.DailyAdjustments(ctx, dbcore.GetDBInstance(), day, day.AddDate(0, 0, 1))
+	adjustments, err := loadDashboardDailyAdjustments(ctx, dbcore.GetReadDBInstance(), day, day.AddDate(0, 0, 1), today, now, day.Equal(today))
 	if err != nil {
 		return nil, fmt.Errorf("read dashboard traffic calibration: %w", err)
 	}
 	return dashboardTrafficDayItems(clientList, usage, adjustments, key), nil
 }
 
-func listDashboardTrafficClients(ctx context.Context) ([]models.Client, error) {
-	var list []models.Client
-	err := dbcore.GetDBInstance().WithContext(ctx).
-		Select("uuid", "name", "price", "traffic_limit_type", "ipv4", "ipv6", "group", "tags").
-		Order("name ASC").Order("uuid ASC").
-		Find(&list).Error
+func listDashboardTrafficClients(_ context.Context) ([]models.Client, error) {
+	list, err := clients.GetAllClientBasicInfo()
 	if err != nil {
 		return nil, err
 	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Name != list[j].Name {
+			return list[i].Name < list[j].Name
+		}
+		return list[i].UUID < list[j].UUID
+	})
 	return list, nil
 }
 
@@ -165,7 +190,7 @@ func loadDashboardTrafficDayUsage(
 		return usage, nil
 	}
 	var rows []models.TrafficDailyLedger
-	if err := dbcore.GetDBInstance().WithContext(ctx).
+	if err := dbcore.GetReadDBInstance().WithContext(ctx).
 		Select("client", "up_bytes", "down_bytes").
 		Where("day = ?", day.Format(time.DateOnly)).
 		Find(&rows).Error; err != nil {

@@ -4,11 +4,25 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nuomiiiii/lite/database/models"
 	"gorm.io/gorm"
 )
+
+var billingCacheVersion atomic.Uint64
+
+// CacheVersion returns a monotonically increasing generation counter bumped
+// whenever billing data, FX snapshots, or client billing metadata changes.
+func CacheVersion() uint64 {
+	return billingCacheVersion.Load()
+}
+
+// InvalidateCache invalidates cached billing views (such as dashboard overview).
+func InvalidateCache() {
+	billingCacheVersion.Add(1)
+}
 
 const (
 	PriceSourceMigration  = "migration"
@@ -18,30 +32,43 @@ const (
 
 func EnsureInitialPriceVersions(db *gorm.DB, effectiveAt time.Time) error {
 	effectiveAt = effectiveAt.UTC()
-	return db.Transaction(func(tx *gorm.DB) error {
+	created := 0
+	err := db.Transaction(func(tx *gorm.DB) error {
 		var clients []models.Client
 		if err := tx.Find(&clients).Error; err != nil {
 			return fmt.Errorf("list clients for billing migration: %w", err)
 		}
+		if len(clients) == 0 {
+			return nil
+		}
+		var existingClients []string
+		if err := tx.Model(&models.BillingPriceVersion{}).Distinct("client").Pluck("client", &existingClients).Error; err != nil {
+			return err
+		}
+		existingSet := make(map[string]struct{}, len(existingClients))
+		for _, uuid := range existingClients {
+			existingSet[uuid] = struct{}{}
+		}
+		var fxCache fxSnapshotLookup
 		for _, client := range clients {
-			var count int64
-			if err := tx.Model(&models.BillingPriceVersion{}).
-				Where("client = ?", client.UUID).Count(&count).Error; err != nil {
-				return err
-			}
-			if count > 0 {
+			if _, ok := existingSet[client.UUID]; ok {
 				continue
 			}
-			version, err := priceVersionFromClient(tx, client, PriceSourceMigration, effectiveAt)
+			version, err := priceVersionFromClientWithFX(tx, &fxCache, client, PriceSourceMigration, effectiveAt)
 			if err != nil {
 				return fmt.Errorf("create initial billing version for %s: %w", client.UUID, err)
 			}
 			if err := tx.Create(&version).Error; err != nil {
 				return fmt.Errorf("save initial billing version for %s: %w", client.UUID, err)
 			}
+			created++
 		}
 		return nil
 	})
+	if err == nil && created > 0 {
+		InvalidateCache()
+	}
+	return err
 }
 
 func CapturePriceVersion(tx *gorm.DB, existing models.Client, updates map[string]interface{}, source string, effectiveAt time.Time) error {
@@ -73,6 +100,7 @@ func CapturePriceVersion(tx *gorm.DB, existing models.Client, updates map[string
 			}
 		}
 	}
+	InvalidateCache()
 	return nil
 }
 
@@ -80,22 +108,35 @@ func CloseOpenPriceVersions(tx *gorm.DB, clientUUID string, at time.Time) error 
 	if strings.TrimSpace(clientUUID) == "" || !tx.Migrator().HasTable(&models.BillingPriceVersion{}) {
 		return nil
 	}
-	return tx.Model(&models.BillingPriceVersion{}).
+	res := tx.Model(&models.BillingPriceVersion{}).
 		Where("client = ? AND effective_to IS NULL", clientUUID).
-		Update("effective_to", at.UTC()).Error
+		Update("effective_to", at.UTC())
+	if res.Error == nil && res.RowsAffected > 0 {
+		InvalidateCache()
+	}
+	return res.Error
 }
 
 func CloseOrphanedPriceVersions(tx *gorm.DB, at time.Time) error {
 	if !tx.Migrator().HasTable(&models.BillingPriceVersion{}) {
 		return nil
 	}
-	return tx.Model(&models.BillingPriceVersion{}).
+	res := tx.Model(&models.BillingPriceVersion{}).
 		Where("effective_to IS NULL").
 		Where("NOT EXISTS (SELECT 1 FROM clients WHERE clients.uuid = billing_price_versions.client)").
-		Update("effective_to", at.UTC()).Error
+		Update("effective_to", at.UTC())
+	if res.Error == nil && res.RowsAffected > 0 {
+		InvalidateCache()
+	}
+	return res.Error
 }
 
 func priceVersionFromClient(db *gorm.DB, client models.Client, source string, effectiveAt time.Time) (models.BillingPriceVersion, error) {
+	var fxCache fxSnapshotLookup
+	return priceVersionFromClientWithFX(db, &fxCache, client, source, effectiveAt)
+}
+
+func priceVersionFromClientWithFX(db *gorm.DB, fx *fxSnapshotLookup, client models.Client, source string, effectiveAt time.Time) (models.BillingPriceVersion, error) {
 	priceMicros, err := MicrosFromFloat(client.Price)
 	if err != nil {
 		return models.BillingPriceVersion{}, err
@@ -114,20 +155,20 @@ func priceVersionFromClient(db *gorm.DB, client models.Client, source string, ef
 		EffectiveFrom:    effectiveAt.UTC(),
 		Source:           source,
 	}
-	if err := attachPriceVersionFX(db, &version); err != nil {
+	if err := attachPriceVersionFXWithLookup(db, fx, &version); err != nil {
 		return models.BillingPriceVersion{}, err
 	}
 	return version, nil
 }
 
-func attachPriceVersionFX(db *gorm.DB, version *models.BillingPriceVersion) error {
+func attachPriceVersionFXWithLookup(db *gorm.DB, fx *fxSnapshotLookup, version *models.BillingPriceVersion) error {
 	if db == nil || version.PriceMicros <= 0 || !version.CurrencyValid {
 		return nil
 	}
 	if version.FXSnapshotID != nil && version.USDPriceMicros != nil {
 		return nil
 	}
-	snapshotID, usd, err := SnapshotConversion(db, version.PriceMicros, version.Currency)
+	snapshotID, usd, err := fx.convert(db, version.PriceMicros, version.Currency)
 	if err != nil {
 		return err
 	}
@@ -136,27 +177,102 @@ func attachPriceVersionFX(db *gorm.DB, version *models.BillingPriceVersion) erro
 	return nil
 }
 
-func BackfillPriceVersionFX(db *gorm.DB) error {
-	var versions []models.BillingPriceVersion
-	if err := db.Where("fx_snapshot_id IS NULL AND price_micros > 0 AND currency_valid = ?", true).
-		Find(&versions).Error; err != nil {
-		return fmt.Errorf("list billing versions missing FX snapshots: %w", err)
+// HasUnbackfilledFX reports whether any billable price version is missing an
+// FX snapshot lock. Safe to run on read-only pools.
+func HasUnbackfilledFX(db *gorm.DB) (bool, error) {
+	var id uint64
+	// Literal currency_valid = 1 matches partial index idx_billing_price_versions_unbackfilled_fx.
+	err := db.Model(&models.BillingPriceVersion{}).
+		Select("id").
+		Where("fx_snapshot_id IS NULL AND price_micros > 0 AND currency_valid = 1").
+		Limit(1).
+		Scan(&id).Error
+	if err != nil {
+		return false, err
 	}
-	for _, version := range versions {
-		if err := attachPriceVersionFX(db, &version); err != nil {
-			return fmt.Errorf("backfill billing FX for version %d: %w", version.ID, err)
+	return id > 0, nil
+}
+
+func BackfillPriceVersionFX(db *gorm.DB) error {
+	hasUnbackfilled, err := HasUnbackfilledFX(db)
+	if err != nil {
+		return fmt.Errorf("check billing versions missing FX snapshots: %w", err)
+	}
+	if !hasUnbackfilled {
+		return nil
+	}
+	changed := false
+	err = db.Transaction(func(tx *gorm.DB) error {
+		var txErr error
+		changed, txErr = backfillPriceVersionFXInTx(tx)
+		return txErr
+	})
+	if err == nil && changed {
+		InvalidateCache()
+	}
+	return err
+}
+
+// backfillPriceVersionFXIfWritable preserves lazy backfill on writable handles
+// while strictly guaranteeing zero writes (no SQLITE_READONLY) on read-only
+// SQLite pools opened with PRAGMA query_only = 1.
+func backfillPriceVersionFXIfWritable(db *gorm.DB) error {
+	hasUnbackfilled, err := HasUnbackfilledFX(db)
+	if err != nil || !hasUnbackfilled {
+		return err
+	}
+	if db.Dialector != nil && db.Dialector.Name() == "sqlite" {
+		var queryOnly int
+		if qerr := db.Raw("PRAGMA query_only;").Scan(&queryOnly).Error; qerr == nil && queryOnly != 0 {
+			return nil
+		}
+	}
+	return BackfillPriceVersionFX(db)
+}
+
+func backfillPriceVersionFXInTx(tx *gorm.DB) (bool, error) {
+	var versions []models.BillingPriceVersion
+	// Literal currency_valid = 1 matches partial index idx_billing_price_versions_unbackfilled_fx.
+	if err := tx.Where("fx_snapshot_id IS NULL AND price_micros > 0 AND currency_valid = 1").
+		Find(&versions).Error; err != nil {
+		return false, fmt.Errorf("list billing versions missing FX snapshots: %w", err)
+	}
+	if len(versions) == 0 {
+		return false, nil
+	}
+	var fxCache fxSnapshotLookup
+	type pendingUpdate struct {
+		id         uint64
+		snapshotID *uint64
+		usdMicros  *int64
+	}
+	updates := make([]pendingUpdate, 0, len(versions))
+	for i := range versions {
+		version := versions[i]
+		if err := attachPriceVersionFXWithLookup(tx, &fxCache, &version); err != nil {
+			return false, fmt.Errorf("backfill billing FX for version %d: %w", version.ID, err)
 		}
 		if version.FXSnapshotID == nil {
 			continue
 		}
-		if err := db.Model(&models.BillingPriceVersion{}).Where("id = ?", version.ID).Updates(map[string]interface{}{
-			"fx_snapshot_id":   version.FXSnapshotID,
-			"usd_price_micros": version.USDPriceMicros,
+		updates = append(updates, pendingUpdate{
+			id:         version.ID,
+			snapshotID: version.FXSnapshotID,
+			usdMicros:  version.USDPriceMicros,
+		})
+	}
+	if len(updates) == 0 {
+		return false, nil
+	}
+	for _, item := range updates {
+		if err := tx.Model(&models.BillingPriceVersion{}).Where("id = ?", item.id).Updates(map[string]interface{}{
+			"fx_snapshot_id":   item.snapshotID,
+			"usd_price_micros": item.usdMicros,
 		}).Error; err != nil {
-			return fmt.Errorf("save billing FX for version %d: %w", version.ID, err)
+			return false, fmt.Errorf("save billing FX for version %d: %w", item.id, err)
 		}
 	}
-	return nil
+	return true, nil
 }
 
 func clientAfterBillingUpdate(existing models.Client, updates map[string]interface{}) (models.Client, bool, error) {

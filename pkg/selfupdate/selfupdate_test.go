@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -81,39 +80,16 @@ func TestDeploymentTypeHonorsExplicitMarker(t *testing.T) {
 	}
 }
 
-func TestDeploymentTypeFallsBackToKomariEnv(t *testing.T) {
-	t.Setenv("LITE_DEPLOYMENT", "")
-	t.Setenv("KOMARI_DEPLOYMENT", "docker")
-	if got := DeploymentType(); got != DeploymentDocker {
-		t.Fatalf("DeploymentType() = %q, want %q", got, DeploymentDocker)
-	}
-}
-
-func TestServiceNamePrefersLiteEnvThenKomariUnit(t *testing.T) {
+func TestServiceNameUsesLiteEnvOrDefault(t *testing.T) {
 	t.Setenv("LITE_SERVICE_MANAGER", "systemd")
 	t.Setenv("LITE_SERVICE_NAME", "lite-custom")
-	t.Setenv("KOMARI_SERVICE_NAME", "komari")
 	if got := serviceName(); got != "lite-custom.service" {
 		t.Fatalf("serviceName() = %q, want lite-custom.service", got)
 	}
 
 	t.Setenv("LITE_SERVICE_NAME", "")
-	if got := serviceName(); got != "komari.service" {
-		t.Fatalf("serviceName() = %q, want komari.service", got)
-	}
-
-	t.Setenv("KOMARI_SERVICE_NAME", "")
-	previous := lookupServicePID
-	t.Cleanup(func() { lookupServicePID = previous })
-	pid := strconv.Itoa(os.Getpid())
-	lookupServicePID = func(name string) string {
-		if name == "komari.service" {
-			return pid
-		}
-		return "0"
-	}
-	if got := serviceName(); got != "komari.service" {
-		t.Fatalf("detected serviceName() = %q, want komari.service", got)
+	if got := serviceName(); got != defaultService {
+		t.Fatalf("serviceName() = %q, want %s", got, defaultService)
 	}
 }
 
@@ -253,9 +229,8 @@ func TestRunProcdServiceRejectsUnknownAction(t *testing.T) {
 	}
 }
 
-func TestLocalHealthURLFallsBackToKomariListen(t *testing.T) {
-	t.Setenv("LITE_LISTEN", "")
-	t.Setenv("KOMARI_LISTEN", "0.0.0.0:25774")
+func TestLocalHealthURLUsesLiteListen(t *testing.T) {
+	t.Setenv("LITE_LISTEN", "127.0.0.1:27777")
 	previous := os.Args
 	t.Cleanup(func() { os.Args = previous })
 	os.Args = []string{"Lite", "server"}
@@ -263,21 +238,12 @@ func TestLocalHealthURLFallsBackToKomariListen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("localHealthURL() error = %v", err)
 	}
-	if got != "http://127.0.0.1:25774/api/version" {
-		t.Fatalf("localHealthURL() = %q, want Komari listen fallback", got)
-	}
-
-	t.Setenv("LITE_LISTEN", "127.0.0.1:27777")
-	got, err = localHealthURL()
-	if err != nil {
-		t.Fatalf("localHealthURL() error = %v", err)
-	}
 	if got != "http://127.0.0.1:27777/api/version" {
-		t.Fatalf("localHealthURL() = %q, want LITE_LISTEN to win", got)
+		t.Fatalf("localHealthURL() = %q, want LITE_LISTEN address", got)
 	}
 }
 
-func TestConfiguredDatabaseWithinAcceptsKomariDB(t *testing.T) {
+func TestConfiguredDatabaseWithinAcceptsLiteDB(t *testing.T) {
 	root := t.TempDir()
 	dataDir := filepath.Join(root, "data")
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
@@ -285,14 +251,14 @@ func TestConfiguredDatabaseWithinAcceptsKomariDB(t *testing.T) {
 	}
 	previous := os.Args
 	t.Cleanup(func() { os.Args = previous })
-	os.Args = []string{"Lite", "-d", "./data/komari.db"}
+	os.Args = []string{"Lite", "-d", "./data/lite.db"}
 	if !configuredDatabaseWithin(dataDir, root) {
-		t.Fatal("komari.db under data/ should stay a managed database path")
+		t.Fatal("lite.db under data/ should stay a managed database path")
 	}
 }
 
 func TestManifestSelectsCurrentPlatformAndValidatesChecksum(t *testing.T) {
-	assetName := "komari-" + runtime.GOOS + "-" + runtime.GOARCH
+	assetName := "Lite-" + runtime.GOOS + "-" + runtime.GOARCH
 	manifest := Manifest{
 		Schema:      1,
 		Version:     "2.0.5",
@@ -314,39 +280,6 @@ func TestManifestSelectsCurrentPlatformAndValidatesChecksum(t *testing.T) {
 	}
 	if _, err := manifest.validate("2.0.5", "AB12CD3"); err == nil {
 		t.Fatal("manifest accepted a case-mismatched build identifier")
-	}
-}
-
-func TestManifestPrefersLiteAssetName(t *testing.T) {
-	liteName := "Lite-" + runtime.GOOS + "-" + runtime.GOARCH
-	komariName := "komari-" + runtime.GOOS + "-" + runtime.GOARCH
-	manifest := Manifest{
-		Schema:      1,
-		Version:     "2.2.3",
-		VersionHash: "c0ffeee",
-		Assets: []ManifestAsset{
-			{
-				Name:   komariName,
-				OS:     runtime.GOOS,
-				Arch:   runtime.GOARCH,
-				Size:   11,
-				SHA256: strings.Repeat("b", 64),
-			},
-			{
-				Name:   liteName,
-				OS:     runtime.GOOS,
-				Arch:   runtime.GOARCH,
-				Size:   42,
-				SHA256: strings.Repeat("a", 64),
-			},
-		},
-	}
-	asset, err := manifest.validate("2.2.3", "c0ffeee")
-	if err != nil {
-		t.Fatalf("validate() error = %v", err)
-	}
-	if asset.Name != liteName {
-		t.Fatalf("asset name = %q, want %q", asset.Name, liteName)
 	}
 }
 
@@ -523,7 +456,7 @@ func assertFileContent(t *testing.T, path, want string) {
 	}
 }
 
-func TestFetchReleaseManifestPrefersLiteThenKomari(t *testing.T) {
+func TestFetchReleaseManifestReadsLiteUpdateJSON(t *testing.T) {
 	previous := releaseBaseURL
 	t.Cleanup(func() { releaseBaseURL = previous })
 
@@ -531,20 +464,13 @@ func TestFetchReleaseManifestPrefersLiteThenKomari(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyBody, err := json.Marshal(Manifest{Schema: 1, Version: "2.2.4", VersionHash: "def5678"})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		switch {
-		case strings.HasSuffix(request.URL.Path, "/"+manifestName):
+		if strings.HasSuffix(request.URL.Path, "/"+manifestName) {
 			writer.Write(liteBody)
-		case strings.HasSuffix(request.URL.Path, "/"+legacyManifestName):
-			writer.Write(legacyBody)
-		default:
-			http.NotFound(writer, request)
+			return
 		}
+		http.NotFound(writer, request)
 	}))
 	t.Cleanup(server.Close)
 	releaseBaseURL = server.URL
@@ -554,62 +480,7 @@ func TestFetchReleaseManifestPrefersLiteThenKomari(t *testing.T) {
 		t.Fatalf("fetchReleaseManifest() error = %v", err)
 	}
 	if got.Version != "2.2.5" || got.VersionHash != "abc1234" {
-		t.Fatalf("preferred manifest = %#v", got)
-	}
-}
-
-func TestFetchReleaseManifestFallsBackToKomariFile(t *testing.T) {
-	previous := releaseBaseURL
-	t.Cleanup(func() { releaseBaseURL = previous })
-
-	legacyBody, err := json.Marshal(Manifest{Schema: 1, Version: "2.2.3", VersionHash: "oldhash"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if strings.HasSuffix(request.URL.Path, "/"+legacyManifestName) {
-			writer.Write(legacyBody)
-			return
-		}
-		http.NotFound(writer, request)
-	}))
-	t.Cleanup(server.Close)
-	releaseBaseURL = server.URL
-
-	got, err := fetchReleaseManifest("2.2.3", server.Client())
-	if err != nil {
-		t.Fatalf("fetchReleaseManifest() error = %v", err)
-	}
-	if got.Version != "2.2.3" || got.VersionHash != "oldhash" {
-		t.Fatalf("legacy manifest = %#v", got)
-	}
-}
-
-func TestReadLastResultFallsBackToLegacyUpdateRoot(t *testing.T) {
-	root := t.TempDir()
-	legacy := filepath.Join(root, legacyUpdateRootName)
-	if err := os.MkdirAll(legacy, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	result := UpdateResult{
-		JobID:         "legacy-job",
-		Status:        "succeeded",
-		TargetVersion: "2.2.3",
-		UpdatedAt:     time.Now().UTC(),
-	}
-	content, err := json.Marshal(result)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(legacy, lastResultName), content, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err := ReadLastResult(root)
-	if err != nil || got == nil {
-		t.Fatalf("ReadLastResult() = %#v, err = %v", got, err)
-	}
-	if got.JobID != "legacy-job" || got.Status != "succeeded" {
-		t.Fatalf("legacy last result = %#v", got)
+		t.Fatalf("manifest = %#v", got)
 	}
 }
 

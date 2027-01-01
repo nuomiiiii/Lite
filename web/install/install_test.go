@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -59,8 +60,8 @@ func installBackupArchive(t *testing.T) []byte {
 	writer := zip.NewWriter(&buffer)
 	for name, content := range map[string]string{
 		"lite.db":            "sqlite-data",
-		"metrics.db":           "metrics-data",
-		"komari-backup-markup": "full",
+		"metrics.db":         "metrics-data",
+		"lite-backup-markup": "full",
 	} {
 		entry, err := writer.Create(name)
 		if err != nil {
@@ -181,8 +182,12 @@ func TestInstallRejectsWeakPasswordWithoutCreatingAccount(t *testing.T) {
 }
 
 func TestInstallCompletesAndPersistsSettings(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("data", 0o755); err != nil {
+		t.Fatalf("create data directory: %v", err)
+	}
 	r, db, _ := setupInstallRouter(t)
-	metricDSN := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "metrics.db")) + "?mode=rwc"
+	metricDSN := "file:./data/metrics.db?mode=rwc"
 	response := performJSON(r, http.MethodPost, APIPath+"/complete", completeRequest{
 		Username:    "owner",
 		Password:    "Correct-horse-battery-staple1",
@@ -233,6 +238,37 @@ func TestInstallRejectsUnknownDSN(t *testing.T) {
 	var count int64
 	if err := db.Model(&models.User{}).Count(&count).Error; err != nil || count != 0 {
 		t.Fatalf("failed DSN created users: count=%d err=%v", count, err)
+	}
+}
+
+func TestInstallRejectsUnsafeMetricDSN(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("data", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r, db, _ := setupInstallRouter(t)
+	for _, dsn := range []string{
+		"file:./data/x.db#/../../../outside_dir/leaf",
+		"FILE:./data/x.db",
+		"../outside.db",
+		"./data/lite.db",
+		"./data/lite-instance.key",
+		"user:pass@unix(/var/run/mysqld/mysqld.sock)/metrics",
+		"user:pass@tcp(169.254.169.254:3306)/metrics",
+		"postgres://user:pass@127.0.0.1:5432/metrics?passfile=/etc/passwd",
+		"postgres://user:pass@169.254.169.254:5432/metrics",
+	} {
+		response := performJSON(r, http.MethodPost, APIPath+"/complete", completeRequest{
+			Username: "admin", Password: "Strong-password1", Sitename: "Lite",
+			MetricDSN: dsn,
+		})
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("unsafe DSN %q status = %d, want %d: %s", dsn, response.Code, http.StatusBadRequest, response.Body.String())
+		}
+	}
+	var count int64
+	if err := db.Model(&models.User{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("unsafe DSN created users: count=%d err=%v", count, err)
 	}
 }
 

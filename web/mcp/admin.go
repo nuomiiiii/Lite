@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
@@ -19,6 +20,7 @@ import (
 	"github.com/nuomiiiii/lite/web/api/remote"
 	"github.com/nuomiiiii/lite/web/remotectl"
 	"github.com/nuomiiiii/lite/web/security"
+	"gorm.io/gorm"
 )
 
 func RegisterAdmin(g gin.IRouter) {
@@ -164,7 +166,7 @@ func listAuthorizationRequests(c *gin.Context) {
 	if _, _, ok := requireAdminSession(c); !ok {
 		return
 	}
-	rows, err := pendingAuthorizationRequests(time.Now().UTC(), 20)
+	rows, err := pendingAuthorizationRequests(time.Now().UTC(), maxPendingAuthGlobal+maxPendingUnreadyGlobal)
 	if err != nil {
 		api.RespondError(c, http.StatusInternalServerError, err.Error())
 		return
@@ -177,9 +179,13 @@ func listAuthorizationRequests(c *gin.Context) {
 }
 
 func pendingAuthorizationRequests(now time.Time, limit int) ([]models.MCPAuthorizationRequest, error) {
+	queryLimit := 100
+	if limit > queryLimit {
+		queryLimit = limit
+	}
 	var rows []models.MCPAuthorizationRequest
-	if err := database().Where("status = ?", statusPending).
-		Order("created_at DESC").Limit(100).Find(&rows).Error; err != nil {
+	if err := database().Where("status = ? AND expires_at > ?", statusPending, now).
+		Order("CASE WHEN code_challenge != '' THEN 0 ELSE 1 END ASC, created_at DESC").Limit(queryLimit).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	fresh := make([]models.MCPAuthorizationRequest, 0, len(rows))
@@ -293,39 +299,36 @@ func approveAuthorization(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	// Retire approvals that were granted but never redeemed before measuring
-	// capacity: a lease whose code expired without ever issuing credentials can
-	// never be used, and must not keep blocking new authorizations.
-	if err := expireUnredeemedApprovals(database(), time.Now().UTC()); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	global, user, err := countActiveLeases(principal.UserUUID)
-	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if global >= MaxActiveLeases || user >= MaxActiveLeasesPerUser {
-		api.RespondError(c, http.StatusTooManyRequests, "too many active MCP authorizations")
-		return
-	}
+	// Atomically claim the pending request, verify lease capacity, create the
+	// lease, and mint the authorization code inside one serialized transaction so
+	// concurrent approve/deny calls can never double-issue leases.
+	authorizeMu.Lock()
+	var (
+		lease   models.MCPLease
+		code    string
+		txErr   error
+		txState int
+	)
 	now := time.Now().UTC()
 	longTerm, expiresAt, err := authorizationPolicy(body.LongTerm, now, minutes)
 	if err != nil {
+		authorizeMu.Unlock()
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
 	leaseID, err := newID("ls_")
 	if err != nil {
+		authorizeMu.Unlock()
 		api.RespondError(c, http.StatusInternalServerError, "failed to create authorization")
 		return
 	}
 	familyID, err := newID("tf_")
 	if err != nil {
+		authorizeMu.Unlock()
 		api.RespondError(c, http.StatusInternalServerError, "failed to create authorization")
 		return
 	}
-	lease := models.MCPLease{
+	lease = models.MCPLease{
 		ID:                     leaseID,
 		OwnerUserUUID:          principal.UserUUID,
 		OwnerLoginSessionHash:  accounts.SessionLookupKey(loginSession),
@@ -343,20 +346,58 @@ func approveAuthorization(c *gin.Context) {
 		CreatedAt:              now,
 		ExpiresAt:              expiresAt,
 	}
-	if err := database().Create(&lease).Error; err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
+	txErr = database().Transaction(func(tx *gorm.DB) error {
+		if err := expireUnredeemedApprovals(tx, now); err != nil {
+			txState = http.StatusInternalServerError
+			return err
+		}
+		claim := tx.Model(&models.MCPAuthorizationRequest{}).
+			Where("id = ? AND status = ? AND expires_at > ?", req.ID, statusPending, now).
+			Updates(map[string]any{
+				"status":          statusActive,
+				"owner_user_uuid": principal.UserUUID,
+			})
+		if claim.Error != nil {
+			txState = http.StatusInternalServerError
+			return claim.Error
+		}
+		if claim.RowsAffected == 0 {
+			txState = http.StatusNotFound
+			return errors.New("authorization request not found")
+		}
+		global, user, err := countActiveLeasesTx(tx, principal.UserUUID, now)
+		if err != nil {
+			txState = http.StatusInternalServerError
+			return err
+		}
+		if global >= MaxActiveLeases || user >= MaxActiveLeasesPerUser {
+			txState = http.StatusTooManyRequests
+			return errors.New("too many active MCP authorizations")
+		}
+		if err := tx.Create(&lease).Error; err != nil {
+			txState = http.StatusInternalServerError
+			return err
+		}
+		issued, err := issueAuthorizationCodeTx(tx, lease, req, now)
+		if err != nil {
+			txState = http.StatusInternalServerError
+			return err
+		}
+		code = issued
+		return nil
+	})
+	if txErr == nil {
+		delete(pendingAuthOwnerIP, req.ID)
+	}
+	authorizeMu.Unlock()
+	if txErr != nil {
+		if txState == 0 {
+			txState = http.StatusInternalServerError
+		}
+		api.RespondError(c, txState, txErr.Error())
 		return
 	}
-	code, err := issueAuthorizationCode(lease, req, now)
-	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, err.Error())
-		return
-	}
-	_ = database().Model(&req).Updates(map[string]any{
-		"status":          statusActive,
-		"owner_user_uuid": principal.UserUUID,
-	}).Error
-	redirect, _ := urlWithCode(req.RedirectURI, code, req.State)
+	redirect, _ := urlWithQuery(req.RedirectURI, "code", code, req.State)
 	approveKey := "audit.mcp_approve"
 	if lease.LongTerm {
 		approveKey = "audit.mcp_approve_long"
@@ -383,12 +424,33 @@ func denyAuthorization(c *gin.Context) {
 		return
 	}
 	now := time.Now().UTC()
-	lease, err := recordDeniedAuthorization(database(), req, principal.UserUUID, accounts.SessionLookupKey(loginSession), now)
+	authorizeMu.Lock()
+	var lease models.MCPLease
+	var notFound bool
+	err = database().Transaction(func(tx *gorm.DB) error {
+		created, createErr := recordDeniedAuthorization(tx, req, principal.UserUUID, accounts.SessionLookupKey(loginSession), now)
+		if createErr != nil {
+			if errors.Is(createErr, errAuthorizationRequestNotFound) {
+				notFound = true
+			}
+			return createErr
+		}
+		lease = created
+		return nil
+	})
+	if err == nil {
+		delete(pendingAuthOwnerIP, req.ID)
+	}
+	authorizeMu.Unlock()
 	if err != nil {
+		if notFound {
+			api.RespondError(c, http.StatusNotFound, "authorization request not found")
+			return
+		}
 		api.RespondError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	redirect, _ := urlWithError(req.RedirectURI, "access_denied", req.State)
+	redirect, _ := urlWithQuery(req.RedirectURI, "error", "access_denied", req.State)
 	auditlog.Event(c.ClientIP(), principal.UserUUID, "warn", "audit.mcp_deny", map[string]string{"id": lease.ID})
 	api.RespondSuccess(c, gin.H{
 		"lease_id":     lease.ID,
@@ -440,9 +502,10 @@ func listLeases(c *gin.Context) {
 			"all_nodes":       lease.AllNodes,
 			"created_at":      lease.CreatedAt.UTC(),
 			"expires_at":      lease.ExpiresAt.UTC(),
-			"long_term":       lease.LongTerm,
-			"revoked_at":      lease.RevokedAt,
-			"max_concurrency": lease.MaxConcurrency,
+			"long_term":         lease.LongTerm,
+			"revoked_at":        lease.RevokedAt,
+			"revocation_reason": lease.RevocationReason,
+			"max_concurrency":   lease.MaxConcurrency,
 			"running":         runningOperationCount(lease.ID),
 		})
 	}
@@ -468,8 +531,10 @@ func getLease(c *gin.Context) {
 		"all_nodes":       lease.AllNodes,
 		"created_at":      lease.CreatedAt.UTC(),
 		"expires_at":      lease.ExpiresAt.UTC(),
-		"long_term":       lease.LongTerm,
-		"max_concurrency": lease.MaxConcurrency,
+		"long_term":         lease.LongTerm,
+		"revoked_at":        lease.RevokedAt,
+		"revocation_reason": lease.RevocationReason,
+		"max_concurrency":   lease.MaxConcurrency,
 		"running":         runningOperationCount(lease.ID),
 	})
 }
@@ -570,27 +635,13 @@ func validateTargetSelection(allNodes bool, ids []string) ([]string, error) {
 	return validateTargets(ids)
 }
 
-func urlWithCode(redirectURI, code, state string) (string, error) {
+func urlWithQuery(redirectURI, key, val, state string) (string, error) {
 	parsed, err := parseRedirectURI(redirectURI)
 	if err != nil {
 		return "", err
 	}
 	query := parsed.Query()
-	query.Set("code", code)
-	if state != "" {
-		query.Set("state", state)
-	}
-	parsed.RawQuery = query.Encode()
-	return parsed.String(), nil
-}
-
-func urlWithError(redirectURI, code, state string) (string, error) {
-	parsed, err := parseRedirectURI(redirectURI)
-	if err != nil {
-		return "", err
-	}
-	query := parsed.Query()
-	query.Set("error", code)
+	query.Set(key, val)
 	if state != "" {
 		query.Set("state", state)
 	}

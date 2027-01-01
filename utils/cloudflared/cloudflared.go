@@ -107,7 +107,7 @@ func AutoStart(envToken string) error {
 		if err := SaveToken(token); err != nil {
 			return err
 		}
-		log.Println("[cloudflared] using token from LITE_CLOUDFLARED_TOKEN or KOMARI_CLOUDFLARED_TOKEN")
+		log.Println("[cloudflared] using token from LITE_CLOUDFLARED_TOKEN")
 	}
 
 	if token == "" {
@@ -337,9 +337,6 @@ func resolveBinaryPath() (string, bool) {
 	if envPath := strings.TrimSpace(os.Getenv("LITE_CLOUDFLARED_BIN")); envPath != "" {
 		candidates = append(candidates, envPath)
 	}
-	if envPath := strings.TrimSpace(os.Getenv("KOMARI_CLOUDFLARED_BIN")); envPath != "" {
-		candidates = append(candidates, envPath)
-	}
 
 	candidates = append(candidates, "cloudflared")
 	if runtime.GOOS == "windows" {
@@ -389,10 +386,5 @@ func looksLikeError(line string) bool {
 }
 
 func cloudflareEnvToken() string {
-	for _, key := range []string{"LITE_CLOUDFLARED_TOKEN", "KOMARI_CLOUDFLARED_TOKEN"} {
-		if token := strings.TrimSpace(os.Getenv(key)); token != "" {
-			return token
-		}
-	}
-	return ""
+	return strings.TrimSpace(os.Getenv("LITE_CLOUDFLARED_TOKEN"))
 }

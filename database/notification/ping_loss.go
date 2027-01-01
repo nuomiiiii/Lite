@@ -470,7 +470,7 @@ func DeletePingLossNotifications(ids []uint) error {
 }
 
 func ListPingLossNotifications() ([]models.PingLossNotification, error) {
-	db := dbcore.GetDBInstance()
+	db := dbcore.GetReadDBInstance()
 	var notifications []models.PingLossNotification
 	err := db.Preload("ClientInfo").Preload("Task").Order("id DESC").Find(&notifications).Error
 	return notifications, err

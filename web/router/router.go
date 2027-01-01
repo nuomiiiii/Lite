@@ -44,6 +44,9 @@ func registerPublicRoutes(r *gin.Engine) {
 	r.GET("/api/logout", public_api.Logout)
 	r.GET("/api/oauth", public_api.OAuth)
 	r.GET("/api/oauth_callback", public_api.OAuthCallback)
+	r.GET("/api/oauth/2fa/status", public_api.OAuth2FAStatus)
+	r.POST("/api/oauth/2fa/verify", public_api.OAuth2FAVerify)
+	r.POST("/api/oauth/2fa/cancel", public_api.OAuth2FACancel)
 	r.GET("/api/mjpeg_live", public_api.MjpegLiveHandler)
 	// /api/clients 是 WebSocket 端点（客户端发 "get"/"get <uuid>" 拉取在线列表与最新上报），
 	// 非 JSON-RPC，保留为 WS handler。
@@ -72,6 +75,7 @@ func registerAgentRoutes(r *gin.Engine) {
 		agentOnly.GET("/v2/rpc", client.WebSocketV2RPC)
 		agentOnly.POST("/v2/rpc", client.UploadV2RPC)
 		agentOnly.GET("/remote", remote.EstablishAgent)
+		mcp.RegisterAgent(agentOnly)
 	}
 }
 
@@ -93,10 +97,10 @@ func registerAdminRoutes(r *gin.Engine) {
 	}
 
 	// --- 二进制/流/重定向类，保留 REST handler ---
-	g.GET("/download/backup", api.RejectAPIKey(), admin.DownloadBackup)
+	g.POST("/download/backup", api.RejectAPIKey(), api.RejectNonSameOriginFetch(), api.RequireSensitive2FA(), admin.DownloadBackup)
 	uploadHandler := admin.NewArchiveUploadHandler()
 	uploadGroup := g.Group("/upload")
-	uploadGroup.Use(api.RejectAPIKey())
+	uploadGroup.Use(api.RejectAPIKey(), api.RejectNonSameOriginFetch())
 	{
 		uploadGroup.POST("/init", uploadHandler.Init)
 		uploadGroup.POST("/chunk", uploadHandler.Chunk)
@@ -120,7 +124,7 @@ func registerAdminRoutes(r *gin.Engine) {
 		account.POST("/passkeys/register/options", admin.PasskeyRegisterOptions)
 		account.POST("/passkeys/register/verify", admin.PasskeyRegisterVerify)
 		account.PATCH("/passkeys/:id", admin.RenamePasskey)
-		account.DELETE("/passkeys/:id", admin.DeletePasskey)
+		account.DELETE("/passkeys/:id", api.RejectNonSameOriginFetch(), api.RequireSensitive2FA(), admin.DeletePasskey)
 	}
 	g.GET("/settings/https", api.RejectAPIKey(), admin.GetHTTPSSettings)
 	g.POST("/settings/https", api.RejectAPIKey(), admin.UpdateHTTPSSettings)
@@ -155,15 +159,17 @@ func registerAdminRoutes(r *gin.Engine) {
 		twoFactor.GET("/generate", admin.Generate2FA)
 		twoFactor.POST("/enable", admin.Enable2FA)
 		twoFactor.POST("/disable", api.RequireSensitive2FA(), admin.Disable2FA)
+		twoFactor.GET("/recovery-codes", admin.Get2FARecoveryCodes)
+		twoFactor.POST("/recovery-codes/regenerate", api.RequireSensitive2FA(), admin.Regenerate2FARecoveryCodes)
 	}
 
 	// oauth2 绑定走重定向，保留 REST handler。API Key 不能改登录绑定。
 	oauth2 := g.Group("/oauth2")
-	oauth2.Use(api.RejectAPIKey())
+	oauth2.Use(api.RejectAPIKey(), api.RejectNonSameOriginFetch())
 	{
 		oauth2.GET("/bind", admin.BindingExternalAccount)
 		oauth2.GET("/confirm-passkey", admin.ConfirmPasskeyExternalAccount)
-		oauth2.POST("/unbind", admin.UnbindExternalAccount)
+		oauth2.POST("/unbind", api.RequireSensitive2FA(), admin.UnbindExternalAccount)
 	}
 
 	// --- 以下全部 JSON -> RPC2 ---
@@ -232,7 +238,7 @@ func registerAdminRoutes(r *gin.Engine) {
 		clientGroup.GET("/:uuid/token", api.RejectAPIKey(), api.RequireSensitive2FA(), jsonRpc.Bind("admin:getClientToken", jsonRpc.WithPath("uuid"), jsonRpc.WithFlat()))
 		clientGroup.POST("/:uuid/token", api.RejectAPIKey(), api.RequireSensitive2FA(), jsonRpc.Bind("admin:getClientToken", jsonRpc.WithPath("uuid"), jsonRpc.WithFlat()))
 		clientGroup.GET("/:uuid/deployment-profile", jsonRpc.Bind("admin:getClientDeploymentProfile", jsonRpc.WithPath("uuid"), jsonRpc.WithRaw()))
-		clientGroup.POST("/:uuid/deployment-profile", jsonRpc.Bind("admin:saveClientDeploymentProfile", jsonRpc.WithPath("uuid"), jsonRpc.WithRaw()))
+		clientGroup.POST("/:uuid/deployment-profile", api.RejectAPIKey(), jsonRpc.Bind("admin:saveClientDeploymentProfile", jsonRpc.WithPath("uuid"), jsonRpc.WithRaw()))
 		clientGroup.GET("/:uuid/traffic-calibration", admin.GetTrafficCalibration)
 		clientGroup.POST("/:uuid/traffic-calibration", admin.UpdateTrafficCalibration)
 		clientGroup.GET("/:uuid/traffic-daily", jsonRpc.Bind("admin:getClientTrafficDaily", jsonRpc.WithPath("uuid"), jsonRpc.WithRaw()))

@@ -2,20 +2,24 @@ package public
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"image"
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
+	"github.com/nuomiiiii/lite/pkg/thememanifest"
 	"golang.org/x/image/draw"
-	"golang.org/x/image/webp"
+	_ "golang.org/x/image/webp"
 )
 
 const (
@@ -25,7 +29,50 @@ const (
 	legacyThemePreviewCardDirName = ".komari"
 	themePreviewCardFileName      = "preview-card.jpg"
 	themePreviewMaxPixels         = 40_000_000
+	maxThemePreviewReadBytes      = 16 << 20
 )
+
+var themePreviewCardLocks sync.Map
+
+func lockThemePreviewCard(themeID string) func() {
+	val, _ := themePreviewCardLocks.LoadOrStore(themeID, &sync.Mutex{})
+	mu := val.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func isDeclaredThemePreviewPath(themeID, cleanSlash string) bool {
+	if isInternalThemeCachePath(cleanSlash) {
+		return false
+	}
+	realBaseDir, ok := resolveLocalThemeBaseDir(themeID)
+	if !ok {
+		return false
+	}
+	manifestPath, ok := thememanifest.FindInDir(realBaseDir)
+	if !ok {
+		return false
+	}
+	realManifest, _, ok := resolveLocalThemeRegularFile(realBaseDir, manifestPath)
+	if !ok {
+		return false
+	}
+	raw, err := os.ReadFile(realManifest)
+	if err != nil {
+		return false
+	}
+	var manifest struct {
+		Preview string `json:"preview"`
+	}
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return false
+	}
+	previewRel, ok := cleanAssetSubpath(manifest.Preview)
+	if !ok || isInternalThemeCachePath(previewRel) {
+		return false
+	}
+	return previewRel == cleanSlash
+}
 
 func isPreviewImagePath(relativePath string) bool {
 	switch strings.ToLower(filepath.Ext(relativePath)) {
@@ -52,28 +99,42 @@ func serveThemeFile(c *gin.Context, themeID, relativePath string) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	cleanPath := filepath.Clean(strings.TrimPrefix(relativePath, "/"))
-	themeBasePath := filepath.Join(DataDir, ThemesDir, themeID)
-	if !isSafePath(themeBasePath, cleanPath) {
+	cleanSlash, ok := cleanAssetSubpath(relativePath)
+	if !ok || isInternalThemeCachePath(cleanSlash) {
 		c.Status(http.StatusNotFound)
 		return
 	}
-	localPath := filepath.Join(themeBasePath, cleanPath)
-	info, err := os.Stat(localPath)
-	if err != nil || info.IsDir() {
-		c.Status(http.StatusNotFound)
-		return
+	cleanPath := filepath.FromSlash(cleanSlash)
+	isPreviewCard := c.Query("card") == "1" && isPreviewImagePath(cleanPath) && isDeclaredThemePreviewPath(themeID, cleanSlash)
+	if !isPreviewCard {
+		if content, mimeType, isGzip, varyEncoding, found := localThemeFileAssetWithContext(c.Request.Context(), themeID, cleanSlash, acceptsGzipEncoding(c)); found {
+			setThemeStaticCacheHeaders(c, cleanPath)
+			applyThemeScriptWorkerPolicy(c, "/"+cleanSlash, mimeType)
+			applyThemePreviewSecurityHeaders(c, mimeType)
+			writeStaticAssetResponse(c, mimeType, content, isGzip, varyEncoding)
+			return
+		}
 	}
 
+	localPath, serveMime, found := localThemePlainFilePath(themeID, cleanSlash)
+	if !found {
+		c.Status(http.StatusNotFound)
+		return
+	}
 	servePath := localPath
-	if c.Query("card") == "1" && isPreviewImagePath(cleanPath) {
-		if cardPath, err := ensureThemePreviewCardFile(themeID, cleanPath, info); err == nil && cardPath != "" {
-			servePath = cardPath
+	if isPreviewCard {
+		if info, err := os.Stat(localPath); err == nil && !info.IsDir() {
+			if cardPath, err := ensureThemePreviewCardFile(themeID, cleanPath, info); err == nil && cardPath != "" {
+				servePath = cardPath
+				serveMime = contentTypeForPath(servePath)
+			}
 		}
 	}
 
 	setThemeStaticCacheHeaders(c, servePath)
-	applyThemeScriptWorkerPolicy(c, "/"+filepath.ToSlash(cleanPath), contentTypeForPath(servePath))
+	applyThemeScriptWorkerPolicy(c, "/"+cleanSlash, serveMime)
+	applyThemePreviewSecurityHeaders(c, serveMime)
+	c.Header("Content-Type", serveMime)
 	c.File(servePath)
 }
 
@@ -83,38 +144,74 @@ func EnsureThemePreviewCard(themeID, previewRelativePath string) error {
 	if !validThemeID(themeID) || strings.TrimSpace(previewRelativePath) == "" {
 		return nil
 	}
-	cleanPath := filepath.Clean(strings.TrimPrefix(previewRelativePath, "/"))
-	themeBasePath := filepath.Join(DataDir, ThemesDir, themeID)
-	if !isSafePath(themeBasePath, cleanPath) || !isPreviewImagePath(cleanPath) {
+	cleanSlash, ok := cleanAssetSubpath(previewRelativePath)
+	if !ok || isInternalThemeCachePath(cleanSlash) || !isPreviewImagePath(cleanSlash) {
 		return nil
 	}
-	info, err := os.Stat(filepath.Join(themeBasePath, cleanPath))
-	if err != nil {
-		return err
+	realBaseDir, ok := resolveLocalThemeBaseDir(themeID)
+	if !ok {
+		return os.ErrNotExist
 	}
-	_, err = ensureThemePreviewCardFile(themeID, cleanPath, info)
+	cleanPath := filepath.FromSlash(cleanSlash)
+	if !isSafePath(realBaseDir, cleanPath) {
+		return nil
+	}
+	_, info, ok := resolveLocalThemeRegularFile(realBaseDir, filepath.Join(realBaseDir, cleanPath))
+	if !ok {
+		return os.ErrNotExist
+	}
+	_, err := ensureThemePreviewCardFile(themeID, cleanPath, info)
 	return err
 }
 
 func ensureThemePreviewCardFile(themeID, cleanPath string, source os.FileInfo) (string, error) {
-	themeBasePath := filepath.Join(DataDir, ThemesDir, themeID)
-	if err := migrateLegacyThemePreviewCardDir(themeBasePath); err != nil {
+	realBaseDir, ok := resolveLocalThemeBaseDir(themeID)
+	if !ok {
+		return "", fmt.Errorf("theme directory is unavailable")
+	}
+
+	unlock := lockThemePreviewCard(realBaseDir)
+	defer unlock()
+
+	realBaseDir, ok = resolveLocalThemeBaseDir(themeID)
+	if !ok {
+		return "", fmt.Errorf("theme directory is unavailable")
+	}
+	cleanSlash, ok := cleanAssetSubpath(filepath.ToSlash(cleanPath))
+	if !ok || isInternalThemeCachePath(cleanSlash) {
+		return "", fmt.Errorf("invalid preview image path")
+	}
+	cleanPath = filepath.FromSlash(cleanSlash)
+	realSourcePath, _, ok := resolveLocalThemeRegularFile(realBaseDir, filepath.Join(realBaseDir, cleanPath))
+	if !ok {
+		return "", fmt.Errorf("preview image escapes theme directory")
+	}
+	if err := rejectSymlinkPreviewCacheDirs(realBaseDir); err != nil {
 		return "", err
 	}
-	sourcePath := filepath.Join(themeBasePath, cleanPath)
-	cardDir := filepath.Join(themeBasePath, themePreviewCardDirName)
+	if err := migrateLegacyThemePreviewCardDir(realBaseDir); err != nil {
+		return "", err
+	}
+	if err := rejectSymlinkPreviewCacheDirs(realBaseDir); err != nil {
+		return "", err
+	}
+	cardDir := filepath.Join(realBaseDir, themePreviewCardDirName)
 	cardPath := filepath.Join(cardDir, themePreviewCardFileName)
 	metaPath := cardPath + ".src"
 
 	expected := sourceFingerprint(cleanPath, source)
-	if current, err := os.ReadFile(metaPath); err == nil && string(current) == expected {
-		if info, err := os.Stat(cardPath); err == nil && !info.IsDir() {
-			_ = os.RemoveAll(filepath.Join(themeBasePath, legacyThemePreviewCardDirName))
-			return cardPath, nil
+	if realMetaPath, _, metaOK := resolveContainedRealPath(realBaseDir, metaPath); metaOK {
+		if current, err := os.ReadFile(realMetaPath); err == nil && string(current) == expected {
+			if realCardPath, _, cardOK := resolveContainedRealPath(realBaseDir, cardPath); cardOK {
+				if info, err := os.Stat(realCardPath); err == nil && info.Mode().IsRegular() {
+					_ = os.RemoveAll(filepath.Join(realBaseDir, legacyThemePreviewCardDirName))
+					return realCardPath, nil
+				}
+			}
 		}
 	}
 
-	card, err := previewCardJPEGFromFile(sourcePath)
+	card, err := previewCardJPEGFromFile(realSourcePath)
 	if err != nil {
 		return "", err
 	}
@@ -124,14 +221,67 @@ func ensureThemePreviewCardFile(themeID, cleanPath string, source os.FileInfo) (
 	if err := os.MkdirAll(cardDir, 0o755); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(cardPath, card, 0o644); err != nil {
+	if err := rejectSymlinkPreviewCacheDirs(realBaseDir); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(metaPath, []byte(expected), 0o644); err != nil {
+	if err := writeFileAtomic(cardDir, cardPath, card, 0o644); err != nil {
 		return "", err
 	}
-	_ = os.RemoveAll(filepath.Join(themeBasePath, legacyThemePreviewCardDirName))
+	if err := writeFileAtomic(cardDir, metaPath, []byte(expected), 0o644); err != nil {
+		return "", err
+	}
+	_ = os.RemoveAll(filepath.Join(realBaseDir, legacyThemePreviewCardDirName))
 	return cardPath, nil
+}
+
+func rejectSymlinkPreviewCacheDirs(realBaseDir string) error {
+	for _, dirName := range []string{themePreviewCardDirName, legacyThemePreviewCardDirName} {
+		dirPath := filepath.Join(realBaseDir, dirName)
+		info, err := os.Lstat(dirPath)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !info.IsDir() {
+			return fmt.Errorf("preview cache path %s is not a real directory", dirName)
+		}
+		if _, _, ok := resolveContainedRealPath(realBaseDir, dirPath); !ok {
+			return fmt.Errorf("preview cache path %s escapes theme directory", dirName)
+		}
+	}
+	return nil
+}
+
+func writeFileAtomic(dir, targetPath string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(dir, ".preview-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, targetPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func migrateLegacyThemePreviewCardDir(themeBasePath string) error {
@@ -158,9 +308,17 @@ func sourceFingerprint(relativePath string, info os.FileInfo) string {
 }
 
 func previewCardJPEGFromFile(path string) ([]byte, error) {
-	content, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
+	}
+	defer file.Close()
+	content, err := io.ReadAll(io.LimitReader(file, maxThemePreviewReadBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(content) > maxThemePreviewReadBytes {
+		return nil, fmt.Errorf("preview image exceeds %d bytes", maxThemePreviewReadBytes)
 	}
 	return PreviewCardJPEG(content)
 }
@@ -190,7 +348,7 @@ func PreviewCardJPEG(src []byte) ([]byte, error) {
 		return nil, nil
 	}
 
-	img, err := decodePreviewImage(src)
+	img, _, err := image.Decode(bytes.NewReader(src))
 	if err != nil {
 		return nil, err
 	}
@@ -228,20 +386,4 @@ func PreviewCardJPEG(src []byte) ([]byte, error) {
 		return nil, err
 	}
 	return out.Bytes(), nil
-}
-
-func decodePreviewImage(src []byte) (image.Image, error) {
-	reader := bytes.NewReader(src)
-	img, format, err := image.Decode(reader)
-	if err == nil {
-		return img, nil
-	}
-	if format == "webp" || looksLikeWebP(src) {
-		return webp.Decode(bytes.NewReader(src))
-	}
-	return nil, err
-}
-
-func looksLikeWebP(src []byte) bool {
-	return len(src) >= 12 && string(src[0:4]) == "RIFF" && string(src[8:12]) == "WEBP"
 }

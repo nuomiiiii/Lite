@@ -86,7 +86,7 @@ func PasskeyRegisterOptions(c *gin.Context) {
 		if errors.Is(err, passkey.ErrNoPasskeys) || errors.Is(err, errInvalidPasskeyMethod) {
 			status = http.StatusBadRequest
 		}
-		if accounts.IsPasswordBusy(err) {
+		if accounts.IsPasswordBusy(err) || api.IsSensitive2FARateLimited(err) || errors.Is(err, errPasskeyConfirmRateLimited) {
 			status = http.StatusTooManyRequests
 		}
 		api.RespondError(c, status, err.Error())
@@ -240,31 +240,51 @@ func DeletePasskey(c *gin.Context) {
 }
 
 var (
-	errInvalidPasskeyMethod = errors.New("invalid passkey confirmation method")
-	errSSOConfirmRequired   = errors.New("SSO confirmation expired")
-	errInvalidCredentials   = errors.New("Invalid credentials")
+	errInvalidPasskeyMethod      = errors.New("invalid passkey confirmation method")
+	errSSOConfirmRequired        = errors.New("SSO confirmation expired")
+	errInvalidCredentials        = errors.New("Invalid credentials")
+	errPasskeyConfirmRateLimited = errors.New("Too many failed attempts; please try again later")
 )
 
 func authorizePasskeyRegister(c *gin.Context, uuidStr, method, password, twoFa, ceremonyID string, credential json.RawMessage) error {
 	switch strings.ToLower(strings.TrimSpace(method)) {
 	case "", "password":
+		clientIP := c.ClientIP()
+		if accounts.ScopedThrottled(clientIP, "passkey-reg-pwd", uuidStr) {
+			return errPasskeyConfirmRateLimited
+		}
 		if err := accounts.VerifyPasswordForUUID(uuidStr, password); err != nil {
 			if accounts.IsPasswordBusy(err) {
 				return err
 			}
+			accounts.RecordScopedFailure(clientIP, "passkey-reg-pwd", uuidStr)
 			return errInvalidCredentials
 		}
+		accounts.ClearScopedFailures(clientIP, "passkey-reg-pwd", uuidStr)
 		c.Set("2fa_code", twoFa)
 		return api.VerifySensitive2FA(c)
 	case "passkey":
+		clientIP := c.ClientIP()
+		if accounts.ScopedThrottled(clientIP, "passkey-confirm", uuidStr) {
+			return errPasskeyConfirmRateLimited
+		}
 		if err := passkey.FinishUserAssertion(c, uuidStr, ceremonyID, credential); err != nil {
+			accounts.RecordScopedFailure(clientIP, "passkey-confirm", uuidStr)
 			if errors.Is(err, passkey.ErrNoPasskeys) || errors.Is(err, passkey.ErrConfirmNotFound) || errors.Is(err, passkey.ErrAssertionMismatch) {
 				return err
 			}
 			return errInvalidCredentials
 		}
+		accounts.ClearScopedFailures(clientIP, "passkey-confirm", uuidStr)
 		return nil
 	case "sso":
+		// Verify 2FA BEFORE consuming the one-time SSO confirm grant so a missing/wrong
+		// 2FA code cannot be bypassed via OAuth bind -> SSO passkey enrollment and does
+		// not force the user to redo OAuth on a typo.
+		c.Set("2fa_code", twoFa)
+		if err := api.VerifySensitive2FA(c); err != nil {
+			return err
+		}
 		return consumeSSOConfirm(c, uuidStr)
 	default:
 		return errInvalidPasskeyMethod
@@ -273,7 +293,7 @@ func authorizePasskeyRegister(c *gin.Context, uuidStr, method, password, twoFa, 
 
 func consumeSSOConfirm(c *gin.Context, uuidStr string) error {
 	token, err := c.Cookie("passkey_confirm_ok")
-	c.SetCookie("passkey_confirm_ok", "", -1, "/", "", false, true)
+	api.SetAuthCookie(c, "passkey_confirm_ok", "", "/", -1)
 	if err != nil || token == "" {
 		return errSSOConfirmRequired
 	}

@@ -102,7 +102,7 @@ func TestLoopbackHealthClientDoesNotChangeOtherHTTPClients(t *testing.T) {
 
 func TestLoopbackHealthRedirectRejectsNonLoopbackTargets(t *testing.T) {
 	tests := []string{
-		"https://komari.example:443/api/version",
+		"https://lite.example:443/api/version",
 		"https://192.168.1.20:443/api/version",
 		"https://8.8.8.8:443/api/version",
 		"https://[2001:db8::1]:443/api/version",
@@ -275,7 +275,7 @@ func TestRollbackFailureReturnsSuccessAndEnsuresServiceStart(t *testing.T) {
 		Message:   "updated service health check: timeout",
 		UpdatedAt: time.Now().UTC(),
 	}
-	if err := tx.finishRollback(result, filepath.Join(root, "missing-komari"), filepath.Join(root, "missing-data")); err != nil {
+	if err := tx.finishRollback(result, filepath.Join(root, "missing-lite"), filepath.Join(root, "missing-data")); err != nil {
 		t.Fatalf("rollback_failed must exit successfully for old Restart=on-failure units: %v", err)
 	}
 	if len(commands) == 0 || commands[len(commands)-1] != "start lite.service" {
@@ -316,7 +316,7 @@ func trustedCertificateWithoutLoopbackSAN(t *testing.T) (tls.Certificate, *x509.
 	}
 	caTemplate := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "Komari test CA"},
+		Subject:               pkix.Name{CommonName: "Lite test CA"},
 		NotBefore:             now.Add(-time.Hour),
 		NotAfter:              now.Add(time.Hour),
 		IsCA:                  true,

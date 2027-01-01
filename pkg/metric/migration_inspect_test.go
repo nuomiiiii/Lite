@@ -144,7 +144,7 @@ func TestSQLiteMigrationInspectorLeavesEmptyDatabaseOnNormalStartup(t *testing.T
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite3", sqliteFilePath(dsn))
+	db, err := sql.Open("sqlite3", SQLiteFilePath(dsn))
 	if err != nil {
 		t.Fatal(err)
 	}

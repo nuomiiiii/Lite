@@ -6,6 +6,9 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build-frontend:
     runs-on: ubuntu-latest
@@ -96,18 +99,20 @@ jobs:
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+          BINARY_EXT: ${{ matrix.binary_extension }}
           CGO_ENABLED: 1
           CC: zig cc -target ${{ matrix.zig_target_triple }}
           GIN_MODE: release
         run: |
-          BINARY_NAME=Lite-${{ matrix.goos }}-${{ matrix.goarch }}
-          # Append the appropriate executable extension based on the OS
-          if [ "${{ matrix.binary_extension }}" != "" ]; then
-            BINARY_NAME=${BINARY_NAME}${{ matrix.binary_extension }}
+          set -euo pipefail
+          BINARY_NAME="Lite-${GOOS}-${GOARCH}${BINARY_EXT}"
+          VERSION="${GITHUB_SHA}"
+          VERSION_HASH="${GITHUB_SHA}"
+          EXTRA_LDFLAGS=""
+          if [ "${GOOS}" = "linux" ]; then
+            EXTRA_LDFLAGS="-extldflags=-Wl,--strip-all"
           fi
-          VERSION="${{ github.sha }}"
-          VERSION_HASH="${{ github.sha }}"
-          go build -trimpath -ldflags="-s -w -X github.com/nuomiiiii/lite/utils.CurrentVersion=${VERSION} -X github.com/nuomiiiii/lite/utils.VersionHash=${VERSION_HASH}" -o $BINARY_NAME
+          go build -trimpath -tags="nomsgpack" -ldflags="-s -w ${EXTRA_LDFLAGS} -X github.com/nuomiiiii/lite/utils.CurrentVersion=${VERSION} -X github.com/nuomiiiii/lite/utils.VersionHash=${VERSION_HASH}" -o "$BINARY_NAME"
 
       - name: Upload binary as artifact
         uses: actions/upload-artifact@v4

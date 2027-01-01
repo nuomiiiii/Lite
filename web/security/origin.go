@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/utils/requestscheme"
 )
 
 func SplitAllowlist(raw string) []string {
@@ -35,7 +36,7 @@ func OriginMatchesRequest(origin string, r *http.Request) bool {
 	if OriginMatchesHost(origin, r.Host) {
 		return true
 	}
-	if !isPrivateProxy(r.RemoteAddr) {
+	if !requestscheme.IsTrustedProxyAddr(r.RemoteAddr, true) {
 		return false
 	}
 	for _, host := range forwardedHosts(r) {
@@ -74,16 +75,56 @@ func remoteOriginOptionalMethod(method string) bool {
 }
 
 func loopbackDevOrigin(origin string, r *http.Request) bool {
-	if !RequestIsLoopback(r) {
+	if !RequestIsLoopback(r) || !isLoopbackHost(r.Host) || hasProxyForwardingHeaders(r) {
 		return false
 	}
 	parsed, err := url.Parse(origin)
 	if err != nil || parsed.Host == "" {
 		return false
 	}
-	host := parsed.Hostname()
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	return isLoopbackHost(parsed.Hostname())
+}
+
+func isLoopbackHost(rawHost string) bool {
+	host := strings.TrimSpace(rawHost)
+	if host == "" {
+		return false
+	}
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		host = parsedHost
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
 	ip := net.ParseIP(host)
-	return (ip != nil && ip.IsLoopback()) || strings.EqualFold(host, "localhost")
+	return ip != nil && ip.IsLoopback()
+}
+
+func hasProxyForwardingHeaders(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	for _, name := range []string{
+		"X-Forwarded-Host",
+		"X-Forwarded-For",
+		"X-Forwarded-Proto",
+		"X-Real-IP",
+		"CF-Connecting-IP",
+		"Via",
+		"Forwarded",
+	} {
+		for _, val := range r.Header.Values(name) {
+			if strings.TrimSpace(val) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func RequestIsLoopback(r *http.Request) bool {
@@ -161,34 +202,59 @@ func normalizeOrigin(raw string) (string, string, bool) {
 	return strings.ToLower(parsed.Scheme) + "://" + host, host, true
 }
 
-func isPrivateProxy(remoteAddr string) bool {
-	host := strings.TrimSpace(remoteAddr)
-	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
-		host = parsedHost
+func hasNonEmptyHeaderValue(values []string) bool {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return true
+		}
 	}
-	ip := net.ParseIP(strings.Trim(host, "[]"))
-	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
+	return false
 }
 
 func forwardedHosts(r *http.Request) []string {
-	hosts := make([]string, 0, 2)
-	for _, value := range strings.Split(r.Header.Get("X-Forwarded-Host"), ",") {
-		if host := cleanForwardedHost(value); host != "" {
-			hosts = append(hosts, host)
+	if values := r.Header.Values("X-Forwarded-Host"); hasNonEmptyHeaderValue(values) {
+		if host := lastForwardedHost(strings.Join(values, ",")); host != "" {
+			return []string{host}
+		}
+		return nil
+	}
+	if values := r.Header.Values("Forwarded"); len(values) > 0 {
+		if host := lastRFCForwardedHost(strings.Join(values, ",")); host != "" {
+			return []string{host}
 		}
 	}
-	for _, forwarded := range strings.Split(r.Header.Get("Forwarded"), ",") {
-		for _, parameter := range strings.Split(forwarded, ";") {
+	return nil
+}
+
+func lastForwardedHost(raw string) string {
+	parts := strings.Split(raw, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if strings.TrimSpace(parts[i]) == "" {
+			continue
+		}
+		return cleanForwardedHost(parts[i])
+	}
+	return ""
+}
+
+func lastRFCForwardedHost(raw string) string {
+	parts := strings.Split(raw, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if strings.TrimSpace(parts[i]) == "" {
+			continue
+		}
+		for _, parameter := range strings.Split(parts[i], ";") {
 			key, value, ok := strings.Cut(parameter, "=")
 			if !ok || !strings.EqualFold(strings.TrimSpace(key), "host") {
 				continue
 			}
 			if host := cleanForwardedHost(value); host != "" {
-				hosts = append(hosts, host)
+				return host
 			}
 		}
+		return ""
 	}
-	return hosts
+	return ""
 }
 
 func cleanForwardedHost(value string) string {
